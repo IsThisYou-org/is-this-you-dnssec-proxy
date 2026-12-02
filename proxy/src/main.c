@@ -40,6 +40,18 @@ static int poll_seconds(void)
     return (int)value;
 }
 
+static const char *run_user(int argc, char **argv)
+{
+    const char *user = getenv("ITY_USER");
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--user") == 0 && i + 1 < argc)
+            user = argv[++i];
+    }
+    if (!user || !user[0])
+        user = "ity";
+    return user;
+}
+
 static int fetch_until_ready(void)
 {
     int delay = 1;
@@ -60,12 +72,13 @@ static int fetch_until_ready(void)
     return 1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     const char *stderr_flag = getenv("ITY_LOG_STDERR");
     const char *url = getenv("ITY_CONFIG_URL");
     const char *token_file = getenv("ITY_TOKEN_FILE");
     const char *ca_file = getenv("ITY_CA_FILE");
+    const char *user = run_user(argc, argv);
     char *token = NULL;
     ity_log_init(stderr_flag && strcmp(stderr_flag, "Y") == 0);
     log_build();
@@ -78,11 +91,22 @@ int main(void)
         ity_log(LOG_ERR, "ITY_CONFIG_URL is required");
         return 1;
     }
+    /* Root-owned mode 0400. Read it before dropping privileges. */
     if (ity_token_load(token_file, &token) != 0) {
         ity_log(LOG_ERR, "cannot read token file %s", token_file);
         return 1;
     }
     ity_log(LOG_NOTICE, "read head-end token from %s", token_file);
+    if (ity_listen() != 0) {
+        explicit_bzero(token, strlen(token));
+        free(token);
+        return 1;
+    }
+    if (ity_drop_privileges(user) != 0) {
+        explicit_bzero(token, strlen(token));
+        free(token);
+        return 1;
+    }
     if (ity_http_configure(url, token, ca_file) != 0) {
         explicit_bzero(token, strlen(token));
         free(token);

@@ -233,14 +233,13 @@ static int listen_on(const char *node, int port, int tcp)
     return fd;
 }
 
-int ity_serve(int poll_seconds)
+static int g_fds[4];
+static int g_tcp[4];
+static int g_nfds;
+
+int ity_listen(void)
 {
     const char *listen_addr = getenv("ITY_LISTEN_ADDR");
-    pthread_t workers[ITY_WORKERS];
-    pthread_t poller;
-    int fds[4];
-    int nfds = 0;
-    int tcp_flags[4];
     const char *port_env = getenv("ITY_LISTEN_PORT");
     int port = 53;
     if (port_env && port_env[0]) {
@@ -260,22 +259,34 @@ int ity_serve(int poll_seconds)
         nodes[nnodes++] = "0.0.0.0";
         nodes[nnodes++] = "::";
     }
+    g_nfds = 0;
     for (int i = 0; i < nnodes; i++) {
         int udp = listen_on(nodes[i], port, 0);
         int tcp = listen_on(nodes[i], port, 1);
         if (udp >= 0) {
-            tcp_flags[nfds] = 0;
-            fds[nfds++] = udp;
+            g_tcp[g_nfds] = 0;
+            g_fds[g_nfds++] = udp;
         }
         if (tcp >= 0) {
-            tcp_flags[nfds] = 1;
-            fds[nfds++] = tcp;
+            g_tcp[g_nfds] = 1;
+            g_fds[g_nfds++] = tcp;
         }
         if (udp < 0 && tcp < 0)
             ity_log(LOG_WARNING, "not listening on %s port %d", nodes[i], port);
     }
-    if (nfds == 0) {
+    if (g_nfds == 0) {
         ity_log(LOG_ERR, "no DNS sockets opened");
+        return 1;
+    }
+    return 0;
+}
+
+int ity_serve(int poll_seconds)
+{
+    pthread_t workers[ITY_WORKERS];
+    pthread_t poller;
+    if (g_nfds == 0) {
+        ity_log(LOG_ERR, "DNS sockets are not open");
         return 1;
     }
     for (int i = 0; i < ITY_WORKERS; i++)
@@ -285,8 +296,8 @@ int ity_serve(int poll_seconds)
     while (!g_stop) {
         struct pollfd pfds[5];
         int np = 0;
-        for (int i = 0; i < nfds; i++) {
-            pfds[np].fd = fds[i];
+        for (int i = 0; i < g_nfds; i++) {
+            pfds[np].fd = g_fds[i];
             pfds[np].events = POLLIN;
             np++;
         }
@@ -303,13 +314,13 @@ int ity_serve(int poll_seconds)
         }
         if (g_stop)
             break;
-        for (int i = 0; i < nfds; i++) {
+        for (int i = 0; i < g_nfds; i++) {
             if ((pfds[i].revents & POLLIN) == 0)
                 continue;
-            if (tcp_flags[i]) {
+            if (g_tcp[i]) {
                 struct sockaddr_storage peer;
                 socklen_t peerlen = sizeof peer;
-                int fd = accept(fds[i], (struct sockaddr *)&peer, &peerlen);
+                int fd = accept(g_fds[i], (struct sockaddr *)&peer, &peerlen);
                 struct job job;
                 if (fd < 0)
                     continue;
@@ -322,12 +333,12 @@ int ity_serve(int poll_seconds)
                 uint8_t buf[65535];
                 struct sockaddr_storage peer;
                 socklen_t peerlen = sizeof peer;
-                ssize_t n = recvfrom(fds[i], buf, sizeof buf, 0, (struct sockaddr *)&peer, &peerlen);
+                ssize_t n = recvfrom(g_fds[i], buf, sizeof buf, 0, (struct sockaddr *)&peer, &peerlen);
                 struct job job;
                 if (n < 12)
                     continue;
                 memset(&job, 0, sizeof job);
-                job.fd = fds[i];
+                job.fd = g_fds[i];
                 job.data = malloc((size_t)n);
                 if (!job.data)
                     continue;
@@ -346,7 +357,8 @@ int ity_serve(int poll_seconds)
     for (int i = 0; i < ITY_WORKERS; i++)
         pthread_join(workers[i], NULL);
     pthread_join(poller, NULL);
-    for (int i = 0; i < nfds; i++)
-        close(fds[i]);
+    for (int i = 0; i < g_nfds; i++)
+        close(g_fds[i]);
+    g_nfds = 0;
     return 0;
 }

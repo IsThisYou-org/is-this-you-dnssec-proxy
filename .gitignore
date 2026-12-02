@@ -7,6 +7,7 @@ proxy/build/
 proxy/tests/test_json
 proxy/tests/test_name
 proxy/tests/test_token
+proxy/tests/test_priv
 proxy/tests/test_sign
 .ruff_cache/
 .pytest_cache/

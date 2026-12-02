@@ -11,11 +11,11 @@ Keys and config live only in memory. Nothing under `/opt/data` is a key.
 ## Token
 
 The recommended way to give the proxy its head-end token is a file, not an
-environment variable. Put the token in a host file mode `0400`, owned by uid
-1000 (the `ity` user inside the image), and bind-mount it read-only at
-`/run/secrets/ity_token`. The process reads that file once at start-up and
-sends it on later polls as the `X-ITY-Token` header. `ITY_TOKEN`, if set, is
-ignored.
+environment variable. On the host, mode `0400`, owned by root. Bind-mount it
+read-only at `/run/secrets/ity_token`. The process starts as root, reads that
+file once, binds UDP and TCP, then drops to the run-as user before it fetches
+the config or sends any network traffic. It sends the token on later polls as
+the `X-ITY-Token` header. `ITY_TOKEN`, if set, is ignored.
 
 `ITY_TOKEN_FILE` overrides the path. Leave it unset in production so the
 default `/run/secrets/ity_token` is used. `/run` in the image is a symlink to
@@ -30,6 +30,8 @@ The container is read-only apart from the data volume and the tmpfs behind
 date +%Y%m%d.%H%M > build.txt
 docker build -t ity-proxy .
 docker run --read-only --tmpfs /dev/shm \
+  --cap-drop ALL \
+  --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID \
   -v ity-proxy-data:/opt/data \
   -p 53:53/udp -p 53:53/tcp \
   --mount type=bind,src=/secure/ity_token,dst=/run/secrets/ity_token,readonly \
@@ -37,14 +39,23 @@ docker run --read-only --tmpfs /dev/shm \
   ity-proxy
 ```
 
+Those three capabilities are the minimum. `NET_BIND_SERVICE` is for port 53.
+`SETUID` and `SETGID` are for the drop to the `ity` user (`setgroups`, then
+`setgid`, then `setuid`). The process checks that `setuid(0)` fails afterwards.
+`CMD` is `/usr/local/bin/start_up`, so `docker run … ity-proxy sh` still works
+for debugging.
+
+The run-as account defaults to `ity`. Override it with `ITY_USER` or
+`--user NAME`.
+
 `build.txt` is the image version (`/usr/local/etc/build.txt`). It is not
 committed. The binary is static, built in the image from pinned OpenSSL
 3.5.10 and ldns 1.8.4 sources.
 
-The proxy does not listen until the first config download succeeds. After
-that it polls with `ETag` and `If-Modified-Since` (`ITY_POLL_SECONDS`, default
-10, range 1–300). A rejected token stops serving until the head end accepts
-it again.
+The DNS sockets are bound before the privilege drop. Answers start only after
+the first config download succeeds. After that the proxy polls with `ETag`
+and `If-Modified-Since` (`ITY_POLL_SECONDS`, default 10, range 1–300). A
+rejected token stops serving until the head end accepts it again.
 
 Other environment variables, all optional: `ITY_CA_FILE` (default system CA
 bundle), `ITY_LISTEN_ADDR`, `ITY_LISTEN_PORT` (default 53). RRSIG lifetime,

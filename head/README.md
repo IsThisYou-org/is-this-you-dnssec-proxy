@@ -24,6 +24,7 @@ docker run --read-only --tmpfs /dev/shm \
   ity-head
 ```
 
+`CMD` is `/usr/local/bin/start_up`, so a debugging command replaces it.
 `ITY_TRUSTED_NGINX` is the address gunicorn sees for nginx. `X-Forwarded-For`
 is used only when the TCP peer is that address; the header's first value is
 the proxy's IP. Any other peer is authenticated by its own address, and a

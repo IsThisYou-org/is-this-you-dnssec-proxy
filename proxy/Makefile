@@ -4,7 +4,7 @@ CPPFLAGS += $(shell pkg-config --cflags ldns 2>/dev/null)
 LDFLAGS ?=
 LDLIBS ?= $(shell pkg-config --libs ldns 2>/dev/null) -lssl -lcrypto -pthread
 
-SRCS = src/log.c src/json.c src/b64.c src/name.c src/token.c src/crypto.c src/sign.c \
+SRCS = src/log.c src/json.c src/b64.c src/name.c src/token.c src/priv.c src/crypto.c src/sign.c \
 	src/denial.c src/http.c src/config.c src/upstream.c src/answer.c src/serve.c
 OBJS = $(SRCS:src/%.c=build/%.o)
 
@@ -19,10 +19,11 @@ build/%.o: src/%.c src/ity.h
 	mkdir -p build
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -c -o $@ $<
 
-test: tests/test_json tests/test_name tests/test_token tests/test_sign
+test: tests/test_json tests/test_name tests/test_token tests/test_priv tests/test_sign
 	./tests/test_json
 	./tests/test_name
 	./tests/test_token
+	./tests/test_priv
 	./tests/test_sign
 
 tests/test_json: tests/test_json.c src/json.c src/json.h
@@ -34,8 +35,11 @@ tests/test_name: tests/test_name.c src/name.c src/name.h
 tests/test_token: tests/test_token.c src/token.c src/ity.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ tests/test_token.c src/token.c $(LDLIBS)
 
+tests/test_priv: tests/test_priv.c src/priv.c src/log.c src/ity.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ tests/test_priv.c src/priv.c src/log.c $(LDLIBS)
+
 tests/test_sign: tests/test_sign.c src/crypto.c src/sign.c src/log.c src/b64.c src/ity.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ tests/test_sign.c src/crypto.c src/sign.c src/log.c src/b64.c $(LDLIBS)
 
 clean:
-	rm -rf build ity-proxy tests/test_json tests/test_name tests/test_token tests/test_sign
+	rm -rf build ity-proxy tests/test_json tests/test_name tests/test_token tests/test_priv tests/test_sign

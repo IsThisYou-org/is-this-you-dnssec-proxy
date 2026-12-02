@@ -85,6 +85,11 @@ ldns_rr *ity_make_nsec(const ldns_rdf *owner, const ldns_rdf *next_name, uint32_
 
 int ity_answer(ity_config *cfg, const uint8_t *query, size_t query_length, uint8_t **out, size_t *out_length, int udp);
 
+/* Bind the DNS sockets. Must run as root when the port is 53. */
+int ity_listen(void);
 int ity_serve(int poll_seconds);
+
+/* Drop root after the sockets are bound and before any config fetch. */
+int ity_drop_privileges(const char *username);
 
 #endif

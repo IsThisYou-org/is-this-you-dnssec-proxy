@@ -31,4 +31,4 @@ ENV PYTHONPATH=/opt/ity \
     ITY_BIND=0.0.0.0:8080
 
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/start_up"]
+CMD ["/usr/local/bin/start_up"]

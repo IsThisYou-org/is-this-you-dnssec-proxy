@@ -37,10 +37,7 @@ RUN make -C /src/proxy \
 
 FROM alpine:3.24.4
 
-RUN if ! grep -q '/community$' /etc/apk/repositories; then \
-        echo "https://dl-cdn.alpinelinux.org/alpine/v3.24/community" >> /etc/apk/repositories; \
-    fi \
-    && apk add --no-cache ca-certificates libcap su-exec \
+RUN apk add --no-cache ca-certificates \
     && addgroup -S -g 1000 ity \
     && adduser -S -D -H -u 1000 -G ity -s /sbin/nologin ity
 
@@ -50,7 +47,6 @@ COPY inittab /etc/inittab
 COPY build.txt /usr/local/etc/build.txt
 
 RUN chmod 755 /usr/local/bin/ity-proxy /usr/local/bin/start_up /usr/local/bin/start_syslog /usr/local/bin/start_proxy \
-    && setcap cap_net_bind_service=+ep /usr/local/bin/ity-proxy \
     && rm -rf /run /tmp \
     && ln -s /dev/shm /run \
     && ln -s /dev/shm /tmp \
@@ -58,4 +54,4 @@ RUN chmod 755 /usr/local/bin/ity-proxy /usr/local/bin/start_up /usr/local/bin/st
     && chown ity:ity /opt/data
 
 EXPOSE 53/tcp 53/udp
-ENTRYPOINT ["/usr/local/bin/start_up"]
+CMD ["/usr/local/bin/start_up"]
