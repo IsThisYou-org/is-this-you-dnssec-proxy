@@ -23,15 +23,12 @@ default `/run/secrets/ity_token` is used. `/run` in the image is a symlink to
 
 ## Run
 
-The container is read-only apart from the data volume and the tmpfs behind
-`/tmp` and `/run`.
+The root filesystem is read-only. `/tmp` and `/run` are symlinks to `/dev/shm`.
 
 ```sh
 date +%Y%m%d.%H%M > build.txt
 docker build -t ity-proxy .
-docker run --read-only --tmpfs /dev/shm \
-  --cap-drop ALL \
-  --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID \
+docker run --read-only \
   -v ity-proxy-data:/opt/data \
   -p 53:53/udp -p 53:53/tcp \
   --mount type=bind,src=/secure/ity_token,dst=/run/secrets/ity_token,readonly \
@@ -39,11 +36,10 @@ docker run --read-only --tmpfs /dev/shm \
   ity-proxy
 ```
 
-Those three capabilities are the minimum. `NET_BIND_SERVICE` is for port 53.
-`SETUID` and `SETGID` are for the drop to the `ity` user (`setgroups`, then
-`setgid`, then `setuid`). The process checks that `setuid(0)` fails afterwards.
-`CMD` is `/usr/local/bin/start_up`, so `docker run … ity-proxy sh` still works
-for debugging.
+The process drops to the `ity` user with `setgroups`, then `setgid`, then
+`setuid`, and checks that `setuid(0)` fails afterwards. `CMD` is
+`/usr/local/bin/start_up`, so `docker run … ity-proxy sh` still works for
+debugging.
 
 The run-as account defaults to `ity`. Override it with `ITY_USER` or
 `--user NAME`.

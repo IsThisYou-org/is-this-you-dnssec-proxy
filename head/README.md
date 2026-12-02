@@ -17,7 +17,7 @@ Read-only root, data volume at `/opt/data`.
 ```sh
 date +%Y%m%d.%H%M > build.txt
 docker build -t ity-head .
-docker run --read-only --tmpfs /dev/shm \
+docker run --read-only \
   -v ity-head-data:/opt/data \
   -p 127.0.0.1:8080:8080 \
   -e ITY_TRUSTED_NGINX=127.0.0.1 \
