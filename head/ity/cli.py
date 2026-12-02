@@ -1,0 +1,278 @@
+"""Operator commands for proxies, zones, keys, and rollovers."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+
+from ity.errors import ItyError, TooEarly
+from ity.keys import decode_public, ds_sha256
+from ity.limits import DEFAULT_DS_TTL, DEFAULT_RRSIG_VALIDITY, DEFAULT_TTL_CAP
+from ity.store import Key, Store
+
+_DEFAULT_DB = "/opt/data/ity.sqlite"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        _dispatch(args)
+    except TooEarly as exc:
+        iso = _iso(exc.earliest)
+        print(
+            f"refusing {exc.command}: earliest safe time is {iso} ({exc.earliest}). "
+            "Pass --force to run this step anyway.",
+            file=sys.stderr,
+        )
+        return 2
+    except ItyError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="ity-admin")
+    parser.add_argument("--db", default=os.environ.get("ITY_DB", _DEFAULT_DB))
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    proxy = sub.add_parser("proxy")
+    proxy_sub = proxy.add_subparsers(dest="action", required=True)
+    add_p = proxy_sub.add_parser("add")
+    add_p.add_argument("ip")
+    add_p.add_argument("token")
+    rm_p = proxy_sub.add_parser("remove")
+    rm_p.add_argument("ip")
+    proxy_sub.add_parser("list")
+
+    zone = sub.add_parser("zone")
+    zone_sub = zone.add_subparsers(dest="action", required=True)
+    add_z = zone_sub.add_parser("add")
+    add_z.add_argument("name")
+    add_z.add_argument("--rrsig-validity", type=int, default=DEFAULT_RRSIG_VALIDITY)
+    add_z.add_argument("--ttl-cap", type=int, default=DEFAULT_TTL_CAP)
+    add_z.add_argument("--ds-ttl", type=int, default=DEFAULT_DS_TTL)
+    tune = zone_sub.add_parser("tune")
+    tune.add_argument("name")
+    tune.add_argument("--rrsig-validity", type=int)
+    tune.add_argument("--ttl-cap", type=int)
+    tune.add_argument("--ds-ttl", type=int)
+    rm_z = zone_sub.add_parser("remove")
+    rm_z.add_argument("name")
+    zone_sub.add_parser("list")
+    show = zone_sub.add_parser("show")
+    show.add_argument("name")
+
+    upstream = sub.add_parser("upstream")
+    up_sub = upstream.add_subparsers(dest="action", required=True)
+    add_u = up_sub.add_parser("add")
+    add_u.add_argument("zone")
+    add_u.add_argument("address")
+    add_u.add_argument("port", nargs="?", type=int, default=53)
+    rm_u = up_sub.add_parser("remove")
+    rm_u.add_argument("zone")
+    rm_u.add_argument("address")
+    rm_u.add_argument("port", nargs="?", type=int, default=53)
+
+    keys = sub.add_parser("keys")
+    key_sub = keys.add_subparsers(dest="action", required=True)
+    gen = key_sub.add_parser("generate")
+    gen.add_argument("zone")
+    listing = key_sub.add_parser("list")
+    listing.add_argument("zone")
+
+    ds = sub.add_parser("ds")
+    ds.add_argument("zone")
+
+    status = sub.add_parser("status")
+    status.add_argument("zone")
+
+    for name in ("zsk", "ksk"):
+        node = sub.add_parser(name)
+        node_sub = node.add_subparsers(dest="action", required=True)
+        start = node_sub.add_parser("start")
+        start.add_argument("zone")
+        if name == "ksk":
+            submitted = node_sub.add_parser("ds-submitted")
+            submitted.add_argument("zone")
+            submitted.add_argument("--force", action="store_true")
+        switched = node_sub.add_parser("switch" if name == "zsk" else "finish")
+        switched.add_argument("zone")
+        switched.add_argument("--force", action="store_true")
+        if name == "zsk":
+            finish = node_sub.add_parser("finish")
+            finish.add_argument("zone")
+            finish.add_argument("--force", action="store_true")
+
+    return parser
+
+
+def _dispatch(args: argparse.Namespace) -> None:
+    store = Store(args.db)
+    command = args.command
+    action = getattr(args, "action", None)
+    if command == "proxy" and action == "add":
+        store.add_proxy(args.ip, args.token)
+        print(f"added proxy {args.ip}")
+        print("bounce the head end container so it rewrites the nginx map")
+    elif command == "proxy" and action == "remove":
+        store.remove_proxy(args.ip)
+        print(f"removed proxy {args.ip}")
+        print("bounce the head end container so it rewrites the nginx map")
+    elif command == "proxy" and action == "list":
+        for proxy in store.list_proxies():
+            print(f"{proxy.ip} token={proxy.token} created={_stamp(proxy.created)}")
+    elif command == "zone" and action == "add":
+        name = store.add_zone(args.name, args.rrsig_validity, args.ttl_cap, args.ds_ttl)
+        print(f"added zone {name}")
+    elif command == "zone" and action == "tune":
+        if args.rrsig_validity is None and args.ttl_cap is None and args.ds_ttl is None:
+            raise ItyError("zone tune needs at least one of --rrsig-validity, --ttl-cap, --ds-ttl")
+        store.tune_zone(args.name, args.rrsig_validity, args.ttl_cap, args.ds_ttl)
+        print(f"updated {store.get_zone(args.name).name}")
+    elif command == "zone" and action == "remove":
+        store.remove_zone(args.name)
+        print(f"removed zone {args.name}")
+    elif command == "zone" and action == "list":
+        for zone in store.list_zones():
+            print(f"{zone.name} rrsig_validity={zone.rrsig_validity} ttl_cap={zone.ttl_cap} ds_ttl={zone.ds_ttl}")
+    elif command == "zone" and action == "show":
+        _print_show(store, args.zone)
+    elif command == "upstream" and action == "add":
+        store.add_upstream(args.zone, args.address, args.port)
+        print("added upstream")
+    elif command == "upstream" and action == "remove":
+        store.remove_upstream(args.zone, args.address, args.port)
+        print("removed upstream")
+    elif command == "keys" and action == "generate":
+        store.generate_keys(args.zone)
+        print(f"generated KSK and ZSK for {store.get_zone(args.zone).name}")
+    elif command == "keys" and action == "list":
+        _print_keys(store, args.zone)
+    elif command == "ds":
+        print(_format_ds(store, args.zone), end="")
+    elif command == "status":
+        print(_format_status(store, args.zone), end="")
+    elif command == "zsk" and action == "start":
+        store.zsk_start(args.zone)
+        print("published a new inactive ZSK")
+    elif command == "zsk" and action == "switch":
+        store.zsk_switch(args.zone, force=args.force)
+        print("ZSK signing switched to the new key")
+    elif command == "zsk" and action == "finish":
+        store.zsk_finish(args.zone, force=args.force)
+        print("removed the previous ZSK")
+    elif command == "ksk" and action == "start":
+        store.ksk_start(args.zone)
+        print("new KSK is signing the DNSKEY RRset alongside the previous KSK")
+    elif command == "ksk" and action == "ds-submitted":
+        store.ksk_ds_submitted(args.zone, force=args.force)
+        print("recorded that the new DS is at the parent")
+    elif command == "ksk" and action == "finish":
+        store.ksk_finish(args.zone, force=args.force)
+        print("removed the previous KSK; remove its DS from the parent")
+    else:
+        raise ItyError("unknown command")
+
+
+def _print_show(store: Store, name: str) -> None:
+    zone = store.get_zone(name)
+    print(f"zone: {zone.name}")
+    print(f"rrsig_validity: {zone.rrsig_validity}")
+    print(f"ttl_cap: {zone.ttl_cap}")
+    print(f"ds_ttl: {zone.ds_ttl}")
+    print("upstreams:")
+    upstreams = store.list_upstreams(name)
+    if not upstreams:
+        print("  (none)")
+    for item in upstreams:
+        print(f"  {item.address}:{item.port}")
+    _print_keys(store, name)
+    print(_format_status(store, name), end="")
+    print(_format_ds(store, name), end="")
+
+
+def _print_keys(store: Store, name: str) -> None:
+    now = int(store.now())
+    print("keys:")
+    keys = store.list_keys(name)
+    if not keys:
+        print("  (none)")
+        return
+    for key in keys:
+        active = "yes" if key.active else "no"
+        age = max(0, now - key.created)
+        print(f"  id={key.id} role={key.role} flags={key.flags} active={active} age={age}s")
+        print(f"    created={_stamp(key.created)} published={_stamp(key.published)}")
+        print(f"    activated={_stamp(key.activated)} retired={_stamp(key.retired)} removed={_stamp(key.removed)}")
+        if key.role == "ksk":
+            print(f"    ds_at_parent={_stamp(key.ds_at_parent)}")
+            tag, _digest = ds_sha256(store.get_zone(name).name, key.flags, decode_public(key.public_b64))
+            print(f"    keytag={tag}")
+
+
+def _format_status(store: Store, name: str) -> str:
+    zone = store.get_zone(name)
+    status = store.zone_status(name)
+    now = int(store.now())
+    lines = [f"zone: {zone.name}"]
+    for label, step in (("ZSK", status.zsk), ("KSK", status.ksk)):
+        lines.append(f"{label}: {step.phase}")
+        lines.append(f"  current: {step.summary}")
+        lines.append(f"  next: {step.next_command or 'none'}")
+        if step.earliest is None:
+            lines.append("  earliest: now")
+            lines.append("  ready: yes" if step.next_command else "  ready: no")
+        else:
+            ready = "yes" if now >= step.earliest else "no"
+            lines.append(f"  earliest: {_iso(step.earliest)} ({step.earliest})")
+            lines.append(f"  ready: {ready}")
+    return "\n".join(lines) + "\n"
+
+
+def _format_ds(store: Store, name: str) -> str:
+    zone = store.get_zone(name)
+    keys = [
+        key for key in store.list_keys(name) if key.role == "ksk" and key.removed is None and key.published is not None
+    ]
+    if not keys:
+        return f"{zone.name} has no published KSK\n"
+    ordered = sorted(keys, key=lambda key: (key.created, key.id))
+    lines = []
+    for key in ordered:
+        tag, digest = ds_sha256(zone.name, key.flags, decode_public(key.public_b64))
+        note = _ds_note(key, ordered)
+        lines.append(f"{zone.name} IN DS {tag} 13 2 {digest}{note}")
+    status = store.zone_status(name).ksk
+    if status.phase == "double-sign":
+        lines.append("add the new DS at the parent and keep the previous DS, then run: ksk ds-submitted")
+    elif status.phase == "ds-submitted":
+        lines.append("after the parent DS TTL, run: ksk finish, then remove the previous DS")
+    return "\n".join(lines) + "\n"
+
+
+def _ds_note(key: Key, ordered: list[Key]) -> str:
+    if len(ordered) < 2:
+        return ""
+    if key.id == ordered[-1].id and key.ds_at_parent is None:
+        return "  ; new KSK, add this DS at the parent and keep the previous DS"
+    if key.id == ordered[-1].id:
+        return "  ; new KSK, DS submitted at the parent"
+    return "  ; previous KSK, keep this DS until the key is removed"
+
+
+def _stamp(value: int | None) -> str:
+    if value is None:
+        return "-"
+    return f"{value} ({_iso(value)})"
+
+
+def _iso(value: int) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(value))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

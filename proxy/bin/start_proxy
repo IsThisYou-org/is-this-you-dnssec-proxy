@@ -1,0 +1,20 @@
+#!/bin/sh
+# Start the signer as root. The binary reads the token, binds port 53, then
+# drops to ITY_USER (default ity) before it fetches keys.
+set -eu
+i=0
+while [ ! -S /dev/log ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 20 ]; then
+        exec sleep 11
+    fi
+    sleep 1
+done
+if [ -z "${ITY_CONFIG_URL:-}" ]; then
+    exec sleep 11
+fi
+TOKEN_FILE="${ITY_TOKEN_FILE:-/run/secrets/ity_token}"
+if [ ! -r "$TOKEN_FILE" ]; then
+    exec sleep 11
+fi
+exec /usr/local/bin/ity-proxy

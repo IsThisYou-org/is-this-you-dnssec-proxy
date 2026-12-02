@@ -1,2 +1,31 @@
-# is-this-you-dnssec-proxy
-Is This You - DNSSEC Signing-on-the-fly Proxy
+# Is This You — DNSSEC signing proxy
+
+Issuers in the Is This You identity system can publish from an ordinary
+unsigned authoritative DNS server. [`proxy/`](proxy/) sits in front of that
+server and DNSSEC-signs every answer on the fly. [`head/`](head/) keeps the
+zone keys, tells each proxy what to sign, and drives rollovers.
+
+This is a simple option. Operators can sign the zones any other way that suits them.
+
+| Directory | Role |
+| --- | --- |
+| [`proxy/`](proxy/) | C signer (ldns). Do53 UDP and TCP. |
+| [`head/`](head/) | Python head end. Keys, rollover, per-proxy config. HTTP API: [`head/openapi.yaml`](head/openapi.yaml). |
+
+Both images are Alpine 3.24, run with a read-only root, and keep their writable
+state on a volume mounted at `/opt/data`. Logs go through syslog. See each
+README for `SYSLOG_SERVER`, `SYSLOG_STDOUT`, and the default file
+`/opt/data/logs/messages`.
+
+## dnsdist
+
+A dnsdist packet cache in front of the proxy is out of scope. The cache
+counts TTLs down and does not raise them unless `minTTL` is set. `maxTTL`
+only lowers a TTL. If you add a cache, do not set `minTTL` above the proxy's
+per-zone TTL cap, and keep it well under the RRSIG validity. Do not serve
+stale entries (`staleTTL`, or `setStaleCacheEntriesTTL`). Either of those can
+replay an expired signature or denial.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

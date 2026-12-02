@@ -1,0 +1,8 @@
+#!/bin/sh
+# PID 1. Prepare the data volume, then hand off to init.
+set -eu
+mkdir -p /opt/data/logs 2>/dev/null || true
+if [ -d /opt/data ]; then
+    chown -R ity:ity /opt/data 2>/dev/null || true
+fi
+exec /sbin/init

@@ -1,0 +1,502 @@
+openapi: 3.1.0
+info:
+  title: ity-head
+  version: "1"
+  summary: Config download for the signing proxies
+  description: |
+    HTTP API of the ity-head WSGI application (`ity.app.make_application`).
+    The version is the `/v1/` path prefix. The JSON body has no version field.
+
+    There is one successful route, `GET /v1/config`. The process speaks HTTP.
+    gunicorn binds `ITY_BIND` (default `0.0.0.0:8080`) and does not rewrite
+    `REMOTE_ADDR` (`forwarded_allow_ips` is empty). TLS, when used, is
+    terminated in front of this process. nginx may reject a token before the
+    request arrives; that response is not this API.
+
+    Request handling order:
+
+    1. If `REQUEST_METHOD` is not `GET`, respond 405 with an empty body and
+       `Allow: GET`. The path and the token are not examined.
+    2. If `PATH_INFO` is not exactly `/v1/config`, respond 404 with an empty
+       body. The comparison is case-sensitive. The query string is ignored.
+       The token is not examined.
+    3. Otherwise resolve the client IP, compare `X-ITY-Token`, and respond
+       200, 304, or 403.
+
+    Client IP: `canonical_ip` of `REMOTE_ADDR`, unless `ITY_TRUSTED_NGINX` is
+    set to a non-empty value and the peer is that address in canonical form.
+    Only then is `X-Forwarded-For` read. An empty environment variable is
+    treated as unset, so the header is ignored. When the header is used, only
+    the first comma-separated field is taken, after stripping whitespace, and
+    it must be an IP address. Later fields are ignored. The header is not a
+    list of trusted proxies.
+
+    The token is the `X-ITY-Token` header, compared with
+    `hmac.compare_digest` to the token stored for that client IP. A missing
+    or empty header fails the comparison. The admin CLI's token shape
+    (8–128 characters from `[A-Za-z0-9._:-]`) is not checked again on this
+    request. Every authenticated caller receives the same document: all
+    serveable zones, including private keys. The body is not filtered by
+    caller.
+
+    A zone is included only when it has at least one upstream and, among keys
+    with a publish time and no removal time, both an active KSK and an active
+    ZSK. Active means activated is set and retired is not. Zones are ordered
+    by name. Upstreams are ordered by address string, then port. Keys are
+    ordered by created time, then row id.
+
+    `ETag` is `"<generation>"` (decimal, no weak prefix). `generation` starts
+    at 0 and increases by one on each store write, including writes that do
+    not change the served zones (for example adding a proxy, or a zone that
+    is not serveable yet). `Last-Modified` is the HTTP date of the `updated`
+    meta value, the Unix second of the last such write. It is omitted when
+    that value is 0. Two writes in the same second share a `Last-Modified`
+    and still get different ETags. `updated` is not a JSON field.
+
+    The 200 body is `json.dumps(document, indent=2, sort_keys=True)` encoded
+    as UTF-8, plus a trailing newline.
+
+    ## Ambiguities
+
+    These are places the code is silent or easy to misread. They are not
+    extra behaviour.
+
+    - `ds_ttl` (zone) and `ds_at_parent` (key) are stored and used by the
+      admin CLI. The serializer does not emit them. `removed` is always JSON
+      null here, because a key with a removal time is left out. `published`
+      is always a number, because a key with no publish time is left out.
+    - 403 is the same body for a bad or missing token, an unknown or
+      unparseable client IP, a trusted-nginx peer with a missing or
+      unparseable `X-Forwarded-For`, and an `ITY_TRUSTED_NGINX` value that is
+      not an IP address. There is no `WWW-Authenticate` header.
+    - An IPv4-mapped IPv6 address and the dotted IPv4 form are different
+      strings after canonicalisation, so they do not match the same proxy row.
+    - `If-None-Match` is not a full RFC 9110 list parser. The header is split
+      on commas, each piece is stripped, `*` matches, and a single leading
+      `W/` is removed. The remainder must equal the ETag exactly. Quote
+      escapes are not decoded. A lowercase `w/` does not match. If the header
+      is present at all, even when nothing matches, `If-Modified-Since` is
+      not considered.
+    - `If-Modified-Since` is parsed with these `strptime` formats, in order:
+      `%a, %d %b %Y %H:%M:%S GMT`, `%A, %d-%b-%y %H:%M:%S GMT`, and
+      `%a %b %d %H:%M:%S %Y`. An unparseable value does not yield 304. 304
+      happens when `updated <= parsed`. The code does not call `setlocale`,
+      so a non-English process locale can produce a `Last-Modified` that
+      those formats do not parse.
+    - 404 and 405 set no `Cache-Control` and no `Content-Type`. 403 sets
+      `Cache-Control: no-store` and `Content-Type: application/json` with no
+      charset parameter. 200 and 304 set `Cache-Control: no-store, private`
+      and `Content-Type: application/json; charset=utf-8`. 304 still sends
+      those headers; its body is empty.
+    - `HEAD` is 405. There is no header-only form of GET. `OPTIONS` is 405.
+    - A non-ASCII `X-ITY-Token` makes `hmac.compare_digest` raise
+      `ValueError`. A non-numeric `generation` or `updated` meta value, and
+      SQLite errors, also propagate. This application does not define a
+      status or body for those.
+    - The handler does not recheck the admin CLI timing bounds. It emits the
+      integers stored on the zone. Those bounds, enforced on write, are
+      RRSIG validity 900–86400 seconds, TTL cap 30–86400 seconds, and
+      TTL cap + 300 <= RRSIG validity.
+    - Response headers listed here are the ones the application sets.
+      gunicorn may add others, such as `Date`. Header order is not significant.
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+servers:
+  - url: http://127.0.0.1:8080
+    description: >
+      Loopback form of the default bind. The process listens on ITY_BIND,
+      default 0.0.0.0:8080, and speaks HTTP only.
+tags:
+  - name: config
+    description: The config document served to signing proxies.
+paths:
+  /v1/config:
+    get:
+      tags: [config]
+      operationId: getConfig
+      summary: Download the signing config
+      description: |
+        Returns the current config document, or 304 when the caller's
+        validator still matches. Authentication is the client IP plus
+        `X-ITY-Token`, as described in the document info.
+      security:
+        - ityToken: []
+      parameters:
+        - $ref: "#/components/parameters/X-ITY-Token"
+        - $ref: "#/components/parameters/X-Forwarded-For"
+        - $ref: "#/components/parameters/If-None-Match"
+        - $ref: "#/components/parameters/If-Modified-Since"
+      responses:
+        "200":
+          $ref: "#/components/responses/Config"
+        "304":
+          $ref: "#/components/responses/NotModified"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    head:
+      tags: [config]
+      operationId: headConfig
+      summary: Not implemented
+      description: Any method other than GET is 405, including HEAD. The path and the token are not examined.
+      responses:
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+    post:
+      tags: [config]
+      operationId: postConfig
+      summary: Not implemented
+      description: Any method other than GET is 405. The path and the token are not examined.
+      responses:
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+    put:
+      tags: [config]
+      operationId: putConfig
+      summary: Not implemented
+      description: Any method other than GET is 405. The path and the token are not examined.
+      responses:
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+    patch:
+      tags: [config]
+      operationId: patchConfig
+      summary: Not implemented
+      description: Any method other than GET is 405. The path and the token are not examined.
+      responses:
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+    delete:
+      tags: [config]
+      operationId: deleteConfig
+      summary: Not implemented
+      description: Any method other than GET is 405. The path and the token are not examined.
+      responses:
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+    options:
+      tags: [config]
+      operationId: optionsConfig
+      summary: Not implemented
+      description: >
+        OPTIONS is 405. The application does not advertise CORS or a
+        header-only GET. The path and the token are not examined.
+      responses:
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+components:
+  securitySchemes:
+    ityToken:
+      type: apiKey
+      in: header
+      name: X-ITY-Token
+      description: >
+        Shared secret stored for the client IP. The IP check is not part of
+        this scheme; both are required. See the info description.
+  parameters:
+    X-ITY-Token:
+      name: X-ITY-Token
+      in: header
+      required: true
+      schema:
+        type: string
+      description: >
+        Compared in full with the stored token. Missing and empty are
+        failures (403). The handler does not trim this value.
+    X-Forwarded-For:
+      name: X-Forwarded-For
+      in: header
+      required: false
+      schema:
+        type: string
+      description: >
+        Honoured only when the TCP peer is the canonical address in
+        ITY_TRUSTED_NGINX. Then the first comma-separated field is the
+        client IP, and a missing or unparseable value is 403. Otherwise the
+        header is ignored and the TCP peer is the client IP.
+    If-None-Match:
+      name: If-None-Match
+      in: header
+      required: false
+      schema:
+        type: string
+      description: >
+        When this header is present, a match yields 304 and
+        If-Modified-Since is ignored. See the info description for the
+        match rules this process actually implements.
+    If-Modified-Since:
+      name: If-Modified-Since
+      in: header
+      required: false
+      schema:
+        type: string
+      description: >
+        Considered only when If-None-Match is absent. 304 when the stored
+        updated second is greater than 0 and less than or equal to the
+        parsed time. See the info description for the accepted formats.
+  responses:
+    Config:
+      description: >
+        The current document. Body bytes are pretty-printed JSON with sorted
+        object keys and a trailing newline. The example key material is the
+        base64 of zero bytes, to show the shape. The server generates real
+        P-256 keys and does not emit zeros.
+      headers:
+        Content-Type:
+          $ref: "#/components/headers/JsonContentType"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlPrivate"
+        ETag:
+          $ref: "#/components/headers/ETag"
+        Last-Modified:
+          $ref: "#/components/headers/Last-Modified"
+        Content-Length:
+          $ref: "#/components/headers/Content-Length"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ConfigDocument"
+          example:
+            generation: 1
+            zones:
+              - keys:
+                  - activated: 1700000000
+                    active: true
+                    algorithm: 13
+                    created: 1700000000
+                    flags: 256
+                    private: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+                    public: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+                    published: 1700000000
+                    removed: null
+                    retired: null
+                    role: zsk
+                  - activated: 1700000000
+                    active: true
+                    algorithm: 13
+                    created: 1700000000
+                    flags: 257
+                    private: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+                    public: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+                    published: 1700000000
+                    removed: null
+                    retired: null
+                    role: ksk
+                name: example.com.
+                rrsig_validity: 7200
+                ttl_cap: 300
+                upstreams:
+                  - address: 192.0.2.53
+                    port: 53
+    NotModified:
+      description: >
+        The caller's validator matches. The body is empty. Content-Type,
+        Cache-Control, and ETag are still set, and Last-Modified is set when
+        updated is greater than 0. The generation is only in the ETag.
+      headers:
+        Content-Type:
+          $ref: "#/components/headers/JsonContentType"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlPrivate"
+        ETag:
+          $ref: "#/components/headers/ETag"
+        Last-Modified:
+          $ref: "#/components/headers/Last-Modified"
+        Content-Length:
+          $ref: "#/components/headers/Content-Length"
+    Forbidden:
+      description: >
+        The client IP and token were not accepted. The body is the fixed
+        bytes {"error":"forbidden"} plus a newline, not passed through
+        json.dumps. No ETag or Last-Modified.
+      headers:
+        Content-Type:
+          required: true
+          schema:
+            type: string
+            const: application/json
+          description: No charset parameter, unlike 200 and 304.
+        Cache-Control:
+          required: true
+          schema:
+            type: string
+            const: no-store
+        Content-Length:
+          $ref: "#/components/headers/Content-Length"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Forbidden"
+          example:
+            error: forbidden
+    MethodNotAllowed:
+      description: Empty body. Allow lists GET. No Content-Type and no Cache-Control.
+      headers:
+        Allow:
+          required: true
+          schema:
+            type: string
+            const: GET
+        Content-Length:
+          $ref: "#/components/headers/Content-Length"
+  headers:
+    JsonContentType:
+      required: true
+      schema:
+        type: string
+        const: application/json; charset=utf-8
+    CacheControlPrivate:
+      required: true
+      schema:
+        type: string
+        const: no-store, private
+    ETag:
+      required: true
+      schema:
+        type: string
+        pattern: '^"[0-9]+"$'
+      description: >
+        Double-quoted decimal generation. This is a strong validator. The
+        number is the generation field of the document that would be returned.
+    Last-Modified:
+      required: false
+      schema:
+        type: string
+      description: >
+        IMF-fix date of the updated meta second. Present only when that
+        second is greater than 0. Omitted on a database that has never been
+        written. Format is time.strftime of "%a, %d %b %Y %H:%M:%S GMT" in
+        the process locale.
+    Content-Length:
+      required: true
+      schema:
+        type: string
+        pattern: "^[0-9]+$"
+      description: Decimal length of the body. Zero for 304, 404, and 405.
+  schemas:
+    ConfigDocument:
+      type: object
+      additionalProperties: false
+      required: [generation, zones]
+      properties:
+        generation:
+          type: integer
+          minimum: 0
+          description: >
+            Store generation. Starts at 0. Increases on every store write,
+            not only when the zones array changes.
+        zones:
+          type: array
+          description: Serveable zones only. Empty when none qualify. No length cap in this process.
+          items:
+            $ref: "#/components/schemas/Zone"
+    Zone:
+      type: object
+      additionalProperties: false
+      required: [name, rrsig_validity, ttl_cap, upstreams, keys]
+      properties:
+        name:
+          type: string
+          description: >
+            Canonical zone name: lowercase, absolute, with a trailing dot.
+            Labels match [a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?. The name
+            without the trailing dot is at most 253 characters.
+        rrsig_validity:
+          type: integer
+          description: RRSIG lifetime in seconds, as stored for the zone.
+        ttl_cap:
+          type: integer
+          description: >
+            Per-zone TTL cap in seconds, as stored. Also the DNSKEY TTL the
+            proxy applies. Not revalidated on read.
+        upstreams:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/Upstream"
+        keys:
+          type: array
+          minItems: 2
+          description: >
+            Published keys that have not been removed. At least one active
+            KSK and one active ZSK are present, because a zone that lacks
+            either is omitted.
+          items:
+            $ref: "#/components/schemas/Key"
+    Upstream:
+      type: object
+      additionalProperties: false
+      required: [address, port]
+      properties:
+        address:
+          type: string
+          description: Canonical IP address string (ipaddress), IPv4 or IPv6.
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+    Key:
+      type: object
+      additionalProperties: false
+      required:
+        - role
+        - active
+        - flags
+        - algorithm
+        - private
+        - public
+        - created
+        - published
+        - activated
+        - retired
+        - removed
+      properties:
+        role:
+          type: string
+          enum: [ksk, zsk]
+        active:
+          type: boolean
+          description: >
+            True when activated is set and retired is null. Removed is
+            already null for every key in this array.
+        flags:
+          type: integer
+          enum: [256, 257]
+          description: 257 for a KSK and 256 for a ZSK, as written with the key.
+        algorithm:
+          type: integer
+          const: 13
+          description: ECDSA P-256. The serializer always writes 13.
+        private:
+          type: string
+          description: >
+            Standard base64, with padding, of the 32-byte big-endian ECDSA
+            P-256 private scalar.
+        public:
+          type: string
+          description: >
+            Standard base64, with padding, of the 64-byte X||Y public key
+            used in the DNSKEY RDATA.
+        created:
+          type: integer
+          description: Unix seconds when the key row was inserted.
+        published:
+          type: integer
+          description: Unix seconds. Always a number in this response.
+        activated:
+          type: [integer, "null"]
+          description: Unix seconds when the key became the signer, or null if it has not.
+        retired:
+          type: [integer, "null"]
+          description: Unix seconds when the key stopped signing, or null if it has not.
+        removed:
+          type: "null"
+          description: Always null in this response. Removed keys are omitted.
+    Forbidden:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          const: forbidden

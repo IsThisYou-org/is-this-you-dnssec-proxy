@@ -1,0 +1,115 @@
+# ity-proxy
+
+Do53 front end. It forwards each query to the zone's unsigned authoritative
+server, keeps that server's TTLs (capped), and DNSSEC-signs the answer.
+ECDSA P-256 (algorithm 13). The KSK signs the DNSKEY RRset. One ZSK signs
+everything else. Extra ZSKs may be published and not signing, and more than
+one KSK may sign DNSKEY, as the head end directs during rollover.
+
+Keys and config live only in memory. Nothing under `/opt/data` is a key.
+
+## Token
+
+The recommended way to give the proxy its head-end token is a file, not an
+environment variable. On the host, mode `0400`, owned by root. Bind-mount it
+read-only at `/run/secrets/ity_token`. The process starts as root, reads that
+file once, binds UDP and TCP, then drops to the run-as user before it fetches
+the config or sends any network traffic. It sends the token on later polls as
+the `X-ITY-Token` header. `ITY_TOKEN`, if set, is ignored.
+
+`ITY_TOKEN_FILE` overrides the path. Leave it unset in production so the
+default `/run/secrets/ity_token` is used. `/run` in the image is a symlink to
+`/dev/shm`; the bind mount is still the path above.
+
+## Run
+
+The root filesystem is read-only. `/tmp` and `/run` are symlinks to `/dev/shm`.
+
+```sh
+date +%Y%m%d.%H%M > build.txt
+docker build -t ity-proxy .
+docker run --read-only \
+  -v ity-proxy-data:/opt/data \
+  -p 53:53/udp -p 53:53/tcp \
+  --mount type=bind,src=/secure/ity_token,dst=/run/secrets/ity_token,readonly \
+  -e ITY_CONFIG_URL=https://head.example/v1/config \
+  ity-proxy
+```
+
+The process drops to the `ity` user with `setgroups`, then `setgid`, then
+`setuid`, and checks that `setuid(0)` fails afterwards. `CMD` is
+`/usr/local/bin/start_up`, so `docker run … ity-proxy sh` still works for
+debugging.
+
+The run-as account defaults to `ity`. Override it with `ITY_USER` or
+`--user NAME`.
+
+`build.txt` is the image version (`/usr/local/etc/build.txt`). It is not
+committed. The binary is static, built in the image from pinned OpenSSL
+3.5.10 and ldns 1.8.4 sources.
+
+The DNS sockets are bound before the privilege drop. Answers start only after
+the first config download succeeds. After that the proxy polls with `ETag`
+and `If-Modified-Since` (`ITY_POLL_SECONDS`, default 10, range 1–300). A
+rejected token stops serving until the head end accepts it again.
+
+Other environment variables, all optional: `ITY_CA_FILE` (default system CA
+bundle), `ITY_LISTEN_ADDR`, `ITY_LISTEN_PORT` (default 53). RRSIG lifetime,
+TTL cap, upstreams, and keys come from the head end, not from the environment.
+
+## Syslog
+
+`/usr/local/bin/start_syslog` is the standard one:
+
+- `SYSLOG_SERVER` set: `syslogd -n -R $SYSLOG_SERVER`
+- else `SYSLOG_STDOUT=Y`: `syslogd -n -O -` (stdout, for systemd or a test)
+- else: `/opt/data/logs/messages`
+
+## What it signs
+
+Positive answers are signed with the active ZSK. TTLs from the upstream are
+kept when they are already under the zone cap, and lowered to the cap when
+they are not. The SOA MINIMUM is capped the same way, so a negative answer
+cannot be cached longer than the cap. RRSIG inception is fixed 300 seconds
+in the past; the signature lifetime is the zone's `rrsig_validity`.
+
+DNSKEY queries at the apex are answered from the configured keys and signed
+by every active KSK. They are not forwarded.
+
+## Compact denial (RFC 9824)
+
+Nonexistent names (upstream NXDOMAIN), when the query has the DO bit, are
+answered NOERROR with an empty answer, the SOA, and one NSEC. The NSEC owner
+is the query name, the next name is that name plus a leading label of a
+single zero octet, and the type bitmap is only RRSIG, NSEC, and NXNAME (type
+128). A query with the CO bit (EDNS flag 0x4000) gets the same NSEC with
+rcode NXDOMAIN. Without DO, the original NXDOMAIN is passed through unsigned.
+
+A name that exists but lacks the type uses the same minimal NSEC shape
+without NXNAME. The proxy does not hold the zone, so that bitmap lists
+ordinary types 1–1023 except the queried type and the meta-type range,
+instead of the exact set stored at the name. That stops one denial from
+claiming other types are absent. Unsigned delegations get the RFC 9824
+next-name (a zero octet appended to the first label) and an NS NSEC with no
+DS bit. An explicit NXNAME query is FORMERR.
+
+NSEC3 is not implemented. RFC 9824 says it has no advantage for online signing.
+
+## dnsdist
+
+A dnsdist packet cache in front counts each answer's TTL down. It does not
+raise a TTL unless `minTTL` is set. `maxTTL` only lowers one, so it is not
+the setting that can outlive a signature.
+
+Do not set `minTTL` above the proxy's per-zone TTL cap, and keep it well
+under the RRSIG validity. Do not serve stale cache entries (`staleTTL`, or
+`setStaleCacheEntriesTTL`). Either of those can replay an expired signature
+or denial.
+
+## Local build
+
+```sh
+sudo apt-get install libldns-dev libssl-dev pkg-config
+make -C proxy
+make -C proxy test
+```
