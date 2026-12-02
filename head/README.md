@@ -113,4 +113,5 @@ The parent TTL wait starts then, because the head end cannot see the parent.
 `GET /v1/config` with `X-ITY-Token`. The body is JSON: generation, zones,
 upstreams, and the private keys of keys that are still published. `ETag` is
 the generation. `Cache-Control: no-store`. A zone is omitted until it has an
-upstream, an active KSK, and an active ZSK.
+upstream, an active KSK, and an active ZSK. The contract is
+[openapi.yaml](openapi.yaml).

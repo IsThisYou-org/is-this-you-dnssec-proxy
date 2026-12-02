@@ -10,7 +10,7 @@ This is a simple option. Operators can sign the zones any other way that suits t
 | Directory | Role |
 | --- | --- |
 | [`proxy/`](proxy/) | C signer (ldns). Do53 UDP and TCP. |
-| [`head/`](head/) | Python head end. Keys, rollover, per-proxy config. |
+| [`head/`](head/) | Python head end. Keys, rollover, per-proxy config. HTTP API: [`head/openapi.yaml`](head/openapi.yaml). |
 
 Both images are Alpine 3.24, run with a read-only root, and keep their writable
 state on a volume mounted at `/opt/data`. Logs go through syslog. See each

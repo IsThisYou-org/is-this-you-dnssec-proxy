@@ -23,6 +23,9 @@ jobs:
       - name: unit tests
         working-directory: head
         run: python -m pytest -q
+      - name: openapi
+        working-directory: head
+        run: openapi-spec-validator openapi.yaml
 
   proxy:
     runs-on: ubuntu-latest
