@@ -29,9 +29,11 @@ COPY Makefile /src/proxy/Makefile
 RUN make -C /src/proxy \
         CFLAGS="-std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-deprecated-declarations -pthread" \
         CPPFLAGS="-I/usr/local/static/include" \
-        LDFLAGS="-static" \
+        LDFLAGS="-static -static-libgcc" \
         LDLIBS="/usr/local/static/lib/libldns.a /usr/local/static/lib/libssl.a /usr/local/static/lib/libcrypto.a -pthread" \
-    && if ldd /src/proxy/ity-proxy >/dev/null 2>&1; then echo "expected a static binary"; exit 1; fi
+    && if readelf -d /src/proxy/ity-proxy 2>/dev/null | grep -q NEEDED; then \
+         echo "expected a static binary"; readelf -d /src/proxy/ity-proxy; exit 1; \
+       fi
 
 FROM alpine:3.24.4
 
