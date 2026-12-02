@@ -1,0 +1,19 @@
+#!/bin/sh
+# Start the signer. The head-end token is a file, read by the binary once.
+set -eu
+i=0
+while [ ! -S /dev/log ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 20 ]; then
+        exec sleep 11
+    fi
+    sleep 1
+done
+if [ -z "${ITY_CONFIG_URL:-}" ]; then
+    exec sleep 11
+fi
+TOKEN_FILE="${ITY_TOKEN_FILE:-/run/secrets/ity_token}"
+if ! su-exec ity:ity test -r "$TOKEN_FILE"; then
+    exec sleep 11
+fi
+exec su-exec ity:ity /usr/local/bin/ity-proxy

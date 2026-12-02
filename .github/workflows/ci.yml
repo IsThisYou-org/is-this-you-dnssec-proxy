@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  head:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install python tools
+        run: python -m pip install -r head/requirements-dev.txt
+      - name: ruff
+        working-directory: head
+        run: ruff check
+      - name: yapf
+        working-directory: head
+        run: yapf --diff --recursive ity tests gunicorn.conf.py
+      - name: unit tests
+        working-directory: head
+        run: python -m pytest -q
+
+  proxy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libldns-dev libssl-dev pkg-config ldnsutils bind9-dnsutils
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install python tools
+        run: python -m pip install -r head/requirements-dev.txt
+      - name: build and unit-test the proxy
+        run: make -C proxy && make -C proxy test
+      - name: live signing test
+        run: python tests/functional/live_test.py
+
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: version stamp
+        run: |
+          date +%Y%m%d.%H%M > proxy/build.txt
+          date +%Y%m%d.%H%M > head/build.txt
+      - name: build proxy image
+        run: docker build -t ity-proxy:ci proxy
+      - name: build head image
+        run: docker build -t ity-head:ci head

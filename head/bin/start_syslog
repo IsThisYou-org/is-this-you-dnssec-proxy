@@ -1,0 +1,13 @@
+#!/bin/sh
+# Standard syslog. Remote if SYSLOG_SERVER is set, stdout if SYSLOG_STDOUT=Y,
+# otherwise the data volume. This script must end with exec.
+set -eu
+if [ -n "${SYSLOG_SERVER:-}" ]; then
+    exec /sbin/syslogd -n -R "$SYSLOG_SERVER"
+fi
+if [ "${SYSLOG_STDOUT:-}" = "Y" ]; then
+    exec /sbin/syslogd -n -O -
+fi
+mkdir -p /opt/data/logs || exec sleep 4
+touch /opt/data/logs/messages || exec sleep 4
+exec /sbin/syslogd -n -O /opt/data/logs/messages

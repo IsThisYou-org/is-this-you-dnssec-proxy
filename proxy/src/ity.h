@@ -1,0 +1,90 @@
+#ifndef ITY_H
+#define ITY_H
+
+#define OPENSSL_SUPPRESS_DEPRECATED 1
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include <ldns/ldns.h>
+
+#define ITY_ALGO 13
+#define ITY_INCEPTION_SKEW 300u
+#define ITY_UDP_MAX 1232u
+#define ITY_CO_BIT 0x4000u
+#define ITY_NXNAME 128
+#define ITY_EDE_INVALID_QUERY 30
+#define ITY_UPSTREAM_TIMEOUT_MS 1500
+#define ITY_HTTP_TIMEOUT_MS 10000
+
+typedef struct {
+    struct sockaddr_storage addr;
+    socklen_t length;
+} ity_upstream;
+
+typedef struct {
+    int ksk;
+    int active;
+    uint16_t flags;
+    uint16_t tag;
+    uint32_t activated;
+    ldns_key *key;
+} ity_key;
+
+typedef struct {
+    char *name;
+    ldns_rdf *apex;
+    uint32_t rrsig_validity;
+    uint32_t ttl_cap;
+    ity_upstream *upstream;
+    int nupstreams;
+    ity_key *keys;
+    int nkeys;
+    ldns_rr_list *dnskeys;
+} ity_zone;
+
+typedef struct ity_config {
+    atomic_int refs;
+    long generation;
+    ity_zone *zones;
+    int nzones;
+} ity_config;
+
+void ity_log_init(int also_stderr);
+void ity_log(int priority, const char *fmt, ...);
+
+ity_config *ity_config_acquire(void);
+void ity_config_release(ity_config *cfg);
+void ity_config_install(ity_config *cfg);
+
+/* Read the head-end token once. The recommended path is /run/secrets/ity_token. */
+int ity_token_load(const char *path, char **token_out);
+
+int ity_http_configure(const char *url, const char *token, const char *ca_file);
+/* 1 = new config installed, 0 = not modified, -1 = error, -2 = rejected. */
+int ity_fetch_install(int *http_status);
+
+ldns_pkt *ity_upstream_query(ity_zone *zone, const ldns_rdf *qname, ldns_rr_type qtype);
+
+void ity_install_signals(void);
+int ity_stopping(void);
+
+int ity_b64_decode(const char *text, uint8_t **out, size_t *out_length);
+ldns_key *ity_key_from_raw(const uint8_t *private_key, const uint8_t *public_key, uint16_t flags, ldns_rdf *apex);
+
+ldns_rr_list *ity_sign(ity_zone *zone, ldns_rr_list *rrset, int use_ksk);
+
+size_t ity_nxname_types(ldns_rr_type *out, size_t cap);
+size_t ity_nodata_types(ldns_rr_type qtype, ldns_rr_type *out, size_t cap);
+size_t ity_referral_types(ldns_rr_type *out, size_t cap);
+ldns_rr *ity_make_nsec(const ldns_rdf *owner, const ldns_rdf *next_name, uint32_t ttl, const ldns_rr_type *types,
+                       size_t ntypes);
+
+int ity_answer(ity_config *cfg, const uint8_t *query, size_t query_length, uint8_t **out, size_t *out_length, int udp);
+
+int ity_serve(int poll_seconds);
+
+#endif

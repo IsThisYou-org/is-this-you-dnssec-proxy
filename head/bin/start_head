@@ -1,0 +1,27 @@
+#!/bin/sh
+# Start the config service. Ends with exec. On a start-up error, sleep so init
+# does not respawn in a tight loop.
+set -eu
+i=0
+while [ ! -S /dev/log ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 20 ]; then
+        exec sleep 8
+    fi
+    sleep 1
+done
+cd /opt/ity
+export PYTHONPATH=/opt/ity
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONUNBUFFERED=1
+export HOME=/dev/shm
+export TMPDIR=/dev/shm
+export ITY_DB="${ITY_DB:-/opt/data/ity.sqlite}"
+export ITY_NGINX_MAP="${ITY_NGINX_MAP:-/opt/data/nginx/ity-tokens.conf}"
+if ! su-exec ity:ity /usr/bin/python3 -c 'import os
+from ity.store import Store
+Store(os.environ["ITY_DB"], nginx_map_path=os.environ["ITY_NGINX_MAP"]).write_nginx_map()'; then
+    exec sleep 8
+fi
+rm -f /dev/shm/gunicorn.ctl
+exec su-exec ity:ity /usr/bin/gunicorn --config /opt/ity/gunicorn.conf.py ity.app:application
