@@ -19,10 +19,12 @@ README for `SYSLOG_SERVER`, `SYSLOG_STDOUT`, and the default file
 
 ## dnsdist
 
-A dnsdist cache in front of the proxy is out of scope. If you add one, its
-maximum cache TTL must stay at or below both the RRSIG validity and the
-negative TTL (the per-zone TTL cap). A longer cache would replay a signature
-or a denial after it has expired.
+A dnsdist packet cache in front of the proxy is out of scope. The cache
+counts TTLs down and does not raise them unless `minTTL` is set. `maxTTL`
+only lowers a TTL. If you add a cache, do not set `minTTL` above the proxy's
+per-zone TTL cap, and keep it well under the RRSIG validity. Do not serve
+stale entries (`staleTTL`, or `setStaleCacheEntriesTTL`). Either of those can
+replay an expired signature or denial.
 
 ## Licence
 

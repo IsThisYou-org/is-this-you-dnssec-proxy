@@ -97,8 +97,13 @@ NSEC3 is not implemented. RFC 9824 says it has no advantage for online signing.
 
 ## dnsdist
 
-If a dnsdist cache sits in front, its maximum TTL must be at or below the
-RRSIG validity and the TTL cap. Otherwise it can replay an expired signature
+A dnsdist packet cache in front counts each answer's TTL down. It does not
+raise a TTL unless `minTTL` is set. `maxTTL` only lowers one, so it is not
+the setting that can outlive a signature.
+
+Do not set `minTTL` above the proxy's per-zone TTL cap, and keep it well
+under the RRSIG validity. Do not serve stale cache entries (`staleTTL`, or
+`setStaleCacheEntriesTTL`). Either of those can replay an expired signature
 or denial.
 
 ## Local build
