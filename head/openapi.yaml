@@ -43,7 +43,13 @@ info:
     with a publish time and no removal time, both an active KSK and an active
     ZSK. Active means activated is set and retired is not. Zones are ordered
     by name. Upstreams are ordered by address string, then port. Keys are
-    ordered by created time, then row id.
+    ordered by created time, then row id. A proxy with no zone list receives
+    every serveable zone. A proxy with a list receives only those zones.
+
+    `defaults` is omitted when nothing is set. On a zone, `apex_types`,
+    `below_apex_types`, `ttl_max`, and `ttl_min` are omitted when that zone
+    does not override them. An empty type array is an explicit empty list,
+    which is different from omitting the field.
 
     `ETag` is `"<generation>"` (decimal, no weak prefix). `generation` starts
     at 0 and increases by one on each store write, including writes that do
@@ -385,6 +391,11 @@ components:
           description: >
             Store generation. Starts at 0. Increases on every store write,
             not only when the zones array changes.
+        defaults:
+          $ref: "#/components/schemas/ZoneOverrides"
+          description: >
+            Values used when a zone omits the same field. Omitted entirely
+            when every default is unset.
         zones:
           type: array
           description: Serveable zones only. Empty when none qualify. No length cap in this process.
@@ -407,8 +418,24 @@ components:
         ttl_cap:
           type: integer
           description: >
-            Per-zone TTL cap in seconds, as stored. Also the DNSKEY TTL the
-            proxy applies. Not revalidated on read.
+            Per-zone TTL cap in seconds, as stored. This is the fallback
+            maximum when neither the zone nor defaults set ttl_max. Not
+            revalidated on read.
+        apex_types:
+          $ref: "#/components/schemas/TypeList"
+        below_apex_types:
+          $ref: "#/components/schemas/TypeList"
+        ttl_max:
+          type: integer
+          minimum: 0
+          description: >
+            Override for the maximum TTL. Omitted when the zone inherits it.
+        ttl_min:
+          type: integer
+          minimum: 0
+          description: >
+            Override for the minimum TTL. Omitted when the zone inherits it.
+            No minimum is applied when the zone and the defaults both omit it.
         upstreams:
           type: array
           minItems: 1
@@ -423,6 +450,35 @@ components:
             either is omitted.
           items:
             $ref: "#/components/schemas/Key"
+    ZoneOverrides:
+      type: object
+      additionalProperties: false
+      description: >
+        Optional NODATA type lists and TTL bounds. The proxy resolves each
+        field as the zone value, then this object, then a built-in fallback.
+        The type-list fallback is every ordinary type except the queried
+        type. The ttl_max fallback is the zone ttl_cap. There is no ttl_min
+        fallback, so TTLs are not raised.
+      properties:
+        apex_types:
+          $ref: "#/components/schemas/TypeList"
+        below_apex_types:
+          $ref: "#/components/schemas/TypeList"
+        ttl_max:
+          type: integer
+          minimum: 0
+        ttl_min:
+          type: integer
+          minimum: 0
+    TypeList:
+      type: array
+      maxItems: 32
+      description: >
+        DNS type mnemonics, uppercase, for the NODATA bitmap at that place
+        in the zone. The proxy also sets RRSIG and NSEC, and it omits the
+        queried type. An empty array lists only those two.
+      items:
+        type: string
     Upstream:
       type: object
       additionalProperties: false

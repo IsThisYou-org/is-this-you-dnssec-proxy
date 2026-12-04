@@ -61,6 +61,9 @@ ity-admin proxy add 203.0.113.10 the-token
 ity-admin proxy remove 203.0.113.10
 ity-admin zone add example.com
 ity-admin zone tune example.com --ds-ttl 3600
+ity-admin zone tune example.com --apex-types SOA,NS,DNSKEY,TXT,CAA,MX --below-apex-types TXT,CNAME --ttl-max 300 --ttl-min 30
+ity-admin defaults set --below-apex-types TXT --ttl-max 300
+ity-admin proxy zones 203.0.113.10 example.com
 ity-admin upstream add example.com 192.0.2.53
 ity-admin keys generate example.com
 ity-admin ds example.com
@@ -77,6 +80,20 @@ Tokens are 8–128 characters from `[A-Za-z0-9._:-]`, one per proxy IP.
 Defaults are RRSIG validity 7200 seconds, TTL cap 300 seconds, and parent DS
 TTL 3600 seconds. The TTL cap plus the proxy's fixed 300 second clock skew
 must not exceed the RRSIG validity.
+
+`zone tune` can also set `apex_types`, `below_apex_types`, `ttl_max`, and
+`ttl_min`, or clear one with `--clear-apex-types` and the matching flags.
+`defaults set` stores the same four fields for every zone that does not
+override them. A type list is comma-separated mnemonics (`TXT,CNAME`) or
+`TYPE` plus a number. An empty value is an explicit empty list. Clearing a
+field makes the zone inherit again. `proxy zones` with names serves only
+those zones; `--all` serves every zone, which is the default.
+
+The proxy resolves each of those four fields as the zone value, then the
+config default, then a built-in fallback. The type fallback lists every
+ordinary type except the one that was asked for. The maximum TTL falls
+back to `ttl_cap`. There is no minimum unless one is set. The resolved
+maximum plus 300 seconds must still fit in the zone's RRSIG validity.
 
 `status` reads the key timestamps and prints the phase, the next command, and
 the earliest time that command is safe. A step run before that time exits 2

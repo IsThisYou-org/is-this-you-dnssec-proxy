@@ -53,6 +53,18 @@ typedef struct {
     ldns_rdf *apex;
     uint32_t rrsig_validity;
     uint32_t ttl_cap;
+    /* Resolved bounds. ttl_max falls back to ttl_cap. ttl_min 0 means do not raise. */
+    uint32_t ttl_max;
+    uint32_t ttl_min;
+    /* Set when a zone override or the config default supplied the list.
+     * Unset means the NODATA bitmap is the broad fallback.
+     */
+    ldns_rr_type *apex_types;
+    size_t n_apex_types;
+    int apex_types_set;
+    ldns_rr_type *below_types;
+    size_t n_below_types;
+    int below_types_set;
     ity_upstream *upstream;
     int nupstreams;
     ity_key *keys;
@@ -92,8 +104,11 @@ ldns_key *ity_key_from_raw(const uint8_t *private_key, size_t private_length, co
 
 ldns_rr_list *ity_sign(ity_zone *zone, ldns_rr_list *rrset, int use_ksk);
 
+int ity_ordinary_type(unsigned type);
 size_t ity_nxname_types(ldns_rr_type *out, size_t cap);
 size_t ity_nodata_types(ldns_rr_type qtype, ldns_rr_type *out, size_t cap);
+size_t ity_listed_nodata_types(const ldns_rr_type *listed, size_t nlisted, ldns_rr_type qtype, ldns_rr_type *out,
+                               size_t cap);
 size_t ity_referral_types(ldns_rr_type *out, size_t cap);
 ldns_rr *ity_make_nsec(const ldns_rdf *owner, const ldns_rdf *next_name, uint32_t ttl, const ldns_rr_type *types,
                        size_t ntypes);

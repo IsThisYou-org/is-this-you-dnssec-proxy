@@ -12,6 +12,11 @@ KSK and ZSK have to share one algorithm, so the proxy does not offer a choice
 of curve. `ity-admin ds` prints two DS records for each KSK, SHA-256 then
 SHA-384.
 
+Each proxy downloads the zones it serves. That is every serveable zone unless
+`proxy zones` names a shorter list. A zone may set NODATA type lists and TTL
+bounds; otherwise the config defaults apply, and otherwise the proxy keeps
+its built-in bitmap and the zone TTL cap. Delegation NS is not signed.
+
 | Directory | Role |
 | --- | --- |
 | [`proxy/`](proxy/) | C signer (ldns). Do53 UDP and TCP. |

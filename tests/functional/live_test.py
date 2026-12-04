@@ -41,6 +41,7 @@ from ity.cli import main as admin_main
 from ity.store import Store
 
 ORIGIN = dns.name.from_text("example.test.")
+OTHER = dns.name.from_text("other.test.")
 WWW = dns.name.from_text("www.example.test.")
 ALIAS = dns.name.from_text("alias.example.test.")
 CHILD = dns.name.from_text("child.example.test.")
@@ -63,8 +64,12 @@ class Unsigned(threading.Thread):
         self.udp.settimeout(0.2)
         self.tcp.settimeout(0.2)
         self._stop = threading.Event()
-        self.soa = dns.rrset.from_text(ORIGIN, 86400, "IN", "SOA",
-                                       "ns.example.test. hostmaster.example.test. 1 3600 600 86400 86400")
+        self.soa_minimum = 86400
+
+    @property
+    def soa(self):
+        return dns.rrset.from_text(ORIGIN, 86400, "IN", "SOA",
+                                   f"ns.example.test. hostmaster.example.test. 1 3600 600 86400 {self.soa_minimum}")
 
     def stop(self):
         self._stop.set()
@@ -113,6 +118,10 @@ class Unsigned(threading.Thread):
         question = query.question[0]
         response = dns.message.make_response(query)
         name = question.name
+        if name == OTHER and question.rdtype == dns.rdatatype.A:
+            response.flags |= dns.flags.AA
+            response.answer.append(dns.rrset.from_text(OTHER, 86400, "IN", "A", "192.0.2.9"))
+            return response
         if not name.is_subdomain(ORIGIN):
             response.set_rcode(dns.rcode.REFUSED)
             response.flags &= ~dns.flags.AA
@@ -299,6 +308,102 @@ def wait_until(predicate, timeout=15):
     raise AssertionError(f"condition not met: {last!r}")
 
 
+def nsec_types(response, owner):
+    return set(nsec_of(response, owner).to_text().split()[1:])
+
+
+def check_overrides(db_path, dns_port, unsigned):
+    """Zone override, config default, hard-coded bitmap fallback, and ttl bounds."""
+
+    def bitmap(name, rdtype):
+        message = query(dns_port, name, rdtype, ednsflags=dns.flags.DO)
+        assert message.rcode() == dns.rcode.NOERROR and not message.answer
+        return nsec_types(message, name), message
+
+    assert admin_main([
+        "--db",
+        str(db_path), "defaults", "set", "--apex-types", "SOA,NS,DNSKEY,TXT", "--below-apex-types", "TXT", "--ttl-max",
+        "120"
+    ]) == 0
+
+    def default_applied():
+        types, _message = bitmap(WWW, dns.rdatatype.MX)
+        www = query(dns_port, WWW, dns.rdatatype.A, ednsflags=dns.flags.DO)
+        if not www.answer:
+            return False
+        return types == {"TXT", "RRSIG", "NSEC"} and www.answer[0].ttl == 120
+
+    assert wait_until(default_applied)
+    apex_types, _apex = bitmap(ORIGIN, dns.rdatatype.AAAA)
+    assert apex_types == {"SOA", "NS", "DNSKEY", "TXT", "RRSIG", "NSEC"}
+
+    assert admin_main([
+        "--db",
+        str(db_path), "zone", "tune", "example.test", "--apex-types", "SOA,NS,MX", "--below-apex-types", "TXT,CNAME",
+        "--ttl-max", "200", "--ttl-min", "80"
+    ]) == 0
+    unsigned.soa_minimum = 10
+
+    def zone_applied():
+        types, message = bitmap(WWW, dns.rdatatype.MX)
+        www = query(dns_port, WWW, dns.rdatatype.A, ednsflags=dns.flags.DO)
+        apex = query(dns_port, ORIGIN, dns.rdatatype.A, ednsflags=dns.flags.DO)
+        if not www.answer or not apex.answer:
+            return False
+        soa = message.find_rrset(message.authority, ORIGIN, dns.rdataclass.IN, dns.rdatatype.SOA)
+        nsec = message.find_rrset(message.authority, WWW, dns.rdataclass.IN, dns.rdatatype.NSEC)
+        return (types == {"TXT", "CNAME", "RRSIG", "NSEC"} and www.answer[0].ttl == 200 and apex.answer[0].ttl == 80
+                and soa[0].minimum == 80 and soa.ttl == 200 and nsec.ttl == 200)
+
+    assert wait_until(zone_applied)
+    overridden, _message = bitmap(ORIGIN, dns.rdatatype.AAAA)
+    assert overridden == {"SOA", "NS", "MX", "RRSIG", "NSEC"}
+
+    assert admin_main([
+        "--db",
+        str(db_path), "zone", "tune", "example.test", "--clear-apex-types", "--clear-below-apex-types",
+        "--clear-ttl-max", "--clear-ttl-min"
+    ]) == 0
+    unsigned.soa_minimum = 86400
+
+    def cleared_to_default():
+        types, _message = bitmap(WWW, dns.rdatatype.MX)
+        www = query(dns_port, WWW, dns.rdatatype.A, ednsflags=dns.flags.DO)
+        return bool(www.answer) and types == {"TXT", "RRSIG", "NSEC"} and www.answer[0].ttl == 120
+
+    assert wait_until(cleared_to_default)
+    assert admin_main(
+        ["--db",
+         str(db_path), "defaults", "set", "--clear-apex-types", "--clear-below-apex-types", "--clear-ttl-max"]) == 0
+
+    def hard_fallback():
+        types, _message = bitmap(WWW, dns.rdatatype.TXT)
+        www = query(dns_port, WWW, dns.rdatatype.A, ednsflags=dns.flags.DO)
+        return bool(www.answer) and "A" in types and "MX" in types and "TXT" not in types and www.answer[0].ttl == 300
+
+    assert wait_until(hard_fallback)
+
+    assert admin_main(["--db", str(db_path), "zone", "add", "other.test"]) == 0
+    assert admin_main(["--db", str(db_path), "upstream", "add", "other.test", "127.0.0.1", str(unsigned.port)]) == 0
+    assert admin_main(["--db", str(db_path), "keys", "generate", "other.test"]) == 0
+
+    def other_answers():
+        message = query(dns_port, OTHER, dns.rdatatype.A, ednsflags=dns.flags.DO)
+        return message.rcode() == dns.rcode.NOERROR and message.answer
+
+    assert wait_until(other_answers)
+    assert admin_main(["--db", str(db_path), "proxy", "zones", "127.0.0.1", "example.test"]) == 0
+
+    def other_hidden():
+        message = query(dns_port, OTHER, dns.rdatatype.A)
+        kept = query(dns_port, WWW, dns.rdatatype.A)
+        return message.rcode() == dns.rcode.REFUSED and kept.rcode() == dns.rcode.NOERROR and kept.answer
+
+    assert wait_until(other_hidden)
+    assert admin_main(["--db", str(db_path), "proxy", "zones", "127.0.0.1", "--all"]) == 0
+    assert wait_until(other_answers)
+
+
 def nsec_of(response, owner):
     rrset = response.find_rrset(response.authority, owner, dns.rdataclass.IN, dns.rdatatype.NSEC)
     return rrset[0]
@@ -395,8 +500,9 @@ def main():
             nodata = query(dns_port, WWW, dns.rdatatype.TXT, ednsflags=dns.flags.DO)
             assert nodata.rcode() == dns.rcode.NOERROR and not nodata.answer
             nodata_nsec = nsec_of(nodata, WWW)
-            nodata_types = nodata_nsec.to_text().split()[1:]
+            nodata_types = set(nodata_nsec.to_text().split()[1:])
             assert "TXT" not in nodata_types
+            assert "A" in nodata_types and "MX" in nodata_types
             assert "NXNAME" not in nodata_types and "TYPE128" not in nodata_types
             plain = query(dns_port, missing_name, dns.rdatatype.A)
             assert plain.rcode() == dns.rcode.NXDOMAIN
@@ -413,6 +519,9 @@ def main():
                              dns.rdatatype.A,
                              ednsflags=dns.flags.DO)
             assert dns.flags.AA not in referral.flags
+            assert any(rr.rdtype == dns.rdatatype.NS for rr in referral.authority)
+            assert not any(rr.rdtype == dns.rdatatype.RRSIG and rr.covers == dns.rdatatype.NS
+                           for rr in referral.authority)
             referral_nsec = nsec_of(referral, CHILD)
             assert referral_nsec.next.labels[0] == b"child\x00"
             old_zsk = dns.dnssec.key_id(zsks[0])
@@ -444,6 +553,7 @@ def main():
             assert_delv(dns_port, delv_anchor, "example.test", "DNSKEY")
             assert_unbound(unbound_config, "www.example.test", "A")
             assert_unbound(unbound_config, "example.test", "DNSKEY")
+            check_overrides(db_path, dns_port, unsigned)
             print("live test ok")
             print("zsk pre-publish observed:", rolled)
         except Exception:
