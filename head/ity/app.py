@@ -57,7 +57,7 @@ def make_application(store: Store, trusted_nginx: str | None):
         if proxy is None or not token or not hmac.compare_digest(proxy.token, token):
             log.info("rejected %s", ip)
             return _forbidden(start_response)
-        generation, updated, document = store.snapshot()
+        generation, updated, document = store.snapshot(proxy.ip)
         body = json.dumps(document, indent=2, sort_keys=True).encode("utf-8") + b"\n"
         etag = f'"{generation}"'
         headers = {

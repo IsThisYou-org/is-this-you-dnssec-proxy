@@ -1,18 +1,18 @@
 #include "ity.h"
 
-/* NODATA proofs list every ordinary type except the one that was asked for.
- * The proxy does not hold the zone, so it cannot know the exact set. Setting
- * the other bits keeps this one proof from denying types the upstream may
- * still have. Meta-types stay clear. NXDOMAIN proofs are the RFC 9824 set.
+/* NODATA proofs name the types that exist at the owner, plus RRSIG and NSEC.
+ * A configured list is that set. Without one, the bitmap is every ordinary
+ * type except the query type, so one proof cannot deny a type the upstream
+ * might still hold. Meta-types stay clear. NXDOMAIN proofs are the RFC 9824 set.
  */
 
-static int meta_type(unsigned type)
+int ity_ordinary_type(unsigned type)
 {
     if (type == 0 || type == 41)
-        return 1;
+        return 0;
     if (type >= 128 && type <= 255)
-        return 1;
-    return 0;
+        return 0;
+    return 1;
 }
 
 size_t ity_nxname_types(ldns_rr_type *out, size_t cap)
@@ -39,10 +39,34 @@ size_t ity_nodata_types(ldns_rr_type qtype, ldns_rr_type *out, size_t cap)
 {
     size_t n = 0;
     for (unsigned type = 1; type <= 1023 && n < cap; type++) {
-        if (type == qtype || meta_type(type))
+        if (type == qtype || !ity_ordinary_type(type))
             continue;
         out[n++] = (ldns_rr_type)type;
     }
+    return n;
+}
+
+size_t ity_listed_nodata_types(const ldns_rr_type *listed, size_t nlisted, ldns_rr_type qtype, ldns_rr_type *out,
+                               size_t cap)
+{
+    size_t n = 0;
+    int saw_rrsig = 0;
+    int saw_nsec = 0;
+    if (!listed && nlisted > 0)
+        return 0;
+    for (size_t i = 0; i < nlisted && n < cap; i++) {
+        if (listed[i] == qtype)
+            continue;
+        if (listed[i] == LDNS_RR_TYPE_RRSIG)
+            saw_rrsig = 1;
+        if (listed[i] == LDNS_RR_TYPE_NSEC)
+            saw_nsec = 1;
+        out[n++] = listed[i];
+    }
+    if (!saw_rrsig && n < cap)
+        out[n++] = LDNS_RR_TYPE_RRSIG;
+    if (!saw_nsec && n < cap)
+        out[n++] = LDNS_RR_TYPE_NSEC;
     return n;
 }
 

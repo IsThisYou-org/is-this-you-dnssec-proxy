@@ -25,16 +25,25 @@ static int refused_qtype(ldns_rr_type type)
            type == LDNS_RR_TYPE_NSEC3PARAM;
 }
 
-static void cap_rr(ldns_rr *rr, uint32_t cap)
+static uint32_t clamp_ttl(uint32_t ttl, uint32_t min_ttl, uint32_t max_ttl)
 {
-    if (ldns_rr_ttl(rr) > cap)
-        ldns_rr_set_ttl(rr, cap);
+    if (ttl > max_ttl)
+        ttl = max_ttl;
+    if (ttl < min_ttl)
+        ttl = min_ttl;
+    return ttl;
+}
+
+static void clamp_rr(ldns_rr *rr, uint32_t min_ttl, uint32_t max_ttl)
+{
+    ldns_rr_set_ttl(rr, clamp_ttl(ldns_rr_ttl(rr), min_ttl, max_ttl));
     if (ldns_rr_get_type(rr) != LDNS_RR_TYPE_SOA || ldns_rr_rd_count(rr) < 7)
         return;
     uint32_t minimum = ldns_rdf2native_int32(ldns_rr_rdf(rr, 6));
-    if (minimum <= cap)
+    uint32_t clamped = clamp_ttl(minimum, min_ttl, max_ttl);
+    if (clamped == minimum)
         return;
-    ldns_rdf *replacement = ldns_native2rdf_int32(LDNS_RDF_TYPE_INT32, cap);
+    ldns_rdf *replacement = ldns_native2rdf_int32(LDNS_RDF_TYPE_INT32, clamped);
     ldns_rdf *previous = ldns_rr_set_rdf(rr, replacement, 6);
     ldns_rdf_deep_free(previous);
 }
@@ -166,7 +175,21 @@ static int push_signed(ity_zone *zone, ldns_pkt *reply, ldns_pkt_section section
     return 0;
 }
 
-static ldns_rr_list *collect(ldns_pkt *src, ldns_pkt_section section, uint32_t cap, int skip_dnssec)
+/* Hand the records to the packet without an RRSIG. Delegation NS uses this:
+ * RFC 4035 says the NS set at a zone cut is not signed.
+ */
+static int push_rrs(ldns_pkt *reply, ldns_pkt_section section, ldns_rr_list *owned)
+{
+    if (!owned)
+        return -1;
+    for (size_t i = 0; i < ldns_rr_list_rr_count(owned); i++)
+        ldns_pkt_push_rr(reply, section, ldns_rr_list_rr(owned, i));
+    ldns_rr_list_free(owned);
+    return 0;
+}
+
+static ldns_rr_list *collect(ldns_pkt *src, ldns_pkt_section section, uint32_t min_ttl, uint32_t max_ttl,
+                             int skip_dnssec)
 {
     ldns_rr_list *section_list = NULL;
     if (section == LDNS_SECTION_ANSWER)
@@ -188,7 +211,7 @@ static ldns_rr_list *collect(ldns_pkt *src, ldns_pkt_section section, uint32_t c
         ldns_rr *clone = ldns_rr_clone(rr);
         if (!clone)
             continue;
-        cap_rr(clone, cap);
+        clamp_rr(clone, min_ttl, max_ttl);
         ldns_rr_list_push_rr(out, clone);
     }
     return out;
@@ -309,7 +332,7 @@ static int answer_negative(ity_zone *zone, const ldns_pkt *query, ldns_pkt *up, 
         ldns_rr_free(soa);
         return simple(query, LDNS_RCODE_SERVFAIL, 1, udp, NULL, 0, out, outlen);
     }
-    cap_rr(soa, zone->ttl_cap);
+    clamp_rr(soa, zone->ttl_min, zone->ttl_max);
     uint32_t nsec_ttl = ldns_rr_ttl(soa);
     if (!dobit) {
         ldns_pkt_push_rr(reply, LDNS_SECTION_AUTHORITY, soa);
@@ -328,9 +351,17 @@ static int answer_negative(ity_zone *zone, const ldns_pkt *query, ldns_pkt *up, 
         }
         ldns_rdf *next = name_from_wire(nextwire, nextlen);
         ldns_rr_type types[1024];
-        size_t ntypes = nxdomain ? ity_nxname_types(types, 1024) : ity_nodata_types(ldns_rr_get_type(ldns_rr_list_rr(
-                                                                                      ldns_pkt_question(query), 0)),
-                                                                                  types, 1024);
+        ldns_rr_type qtype = ldns_rr_get_type(ldns_rr_list_rr(ldns_pkt_question(query), 0));
+        int at_apex = ldns_dname_compare(qname, zone->apex) == 0;
+        size_t ntypes;
+        if (nxdomain)
+            ntypes = ity_nxname_types(types, 1024);
+        else if (at_apex && zone->apex_types_set)
+            ntypes = ity_listed_nodata_types(zone->apex_types, zone->n_apex_types, qtype, types, 1024);
+        else if (!at_apex && zone->below_types_set)
+            ntypes = ity_listed_nodata_types(zone->below_types, zone->n_below_types, qtype, types, 1024);
+        else
+            ntypes = ity_nodata_types(qtype, types, 1024);
         ldns_rr *nsec = ity_make_nsec(qname, next, nsec_ttl, types, ntypes);
         ldns_rdf_deep_free(next);
         ldns_rr_list *nsec_set = ldns_rr_list_new();
@@ -396,7 +427,7 @@ static int answer_referral(ity_zone *zone, const ldns_pkt *query, ldns_pkt *up, 
         if (type != LDNS_RR_TYPE_NS && type != LDNS_RR_TYPE_DS)
             continue;
         ldns_rr *clone = ldns_rr_clone(rr);
-        cap_rr(clone, zone->ttl_cap);
+        clamp_rr(clone, zone->ttl_min, zone->ttl_max);
         ldns_rr_list_push_rr(type == LDNS_RR_TYPE_NS ? ns_set : ds_set, clone);
     }
     if (ldns_rr_list_rr_count(ns_set) == 0) {
@@ -405,7 +436,7 @@ static int answer_referral(ity_zone *zone, const ldns_pkt *query, ldns_pkt *up, 
         ldns_pkt_free(reply);
         return -1;
     }
-    if (push_signed(zone, reply, LDNS_SECTION_AUTHORITY, ns_set, 0) != 0) {
+    if (push_rrs(reply, LDNS_SECTION_AUTHORITY, ns_set) != 0) {
         ldns_rr_list_deep_free(ds_set);
         ldns_pkt_free(reply);
         return -1;
@@ -429,7 +460,7 @@ static int answer_referral(ity_zone *zone, const ldns_pkt *query, ldns_pkt *up, 
             ldns_rdf *next = name_from_wire(nextwire, nextlen);
             ldns_rr_type types[4];
             size_t ntypes = ity_referral_types(types, 4);
-            ldns_rr *nsec = ity_make_nsec(cut, next, zone->ttl_cap, types, ntypes);
+            ldns_rr *nsec = ity_make_nsec(cut, next, zone->ttl_max, types, ntypes);
             ldns_rdf_deep_free(next);
             ldns_rr_list *nsec_set = ldns_rr_list_new();
             if (!nsec || !nsec_set) {
@@ -445,7 +476,7 @@ static int answer_referral(ity_zone *zone, const ldns_pkt *query, ldns_pkt *up, 
             }
         }
     }
-    ldns_rr_list *extra = collect(up, LDNS_SECTION_ADDITIONAL, zone->ttl_cap, 1);
+    ldns_rr_list *extra = collect(up, LDNS_SECTION_ADDITIONAL, zone->ttl_min, zone->ttl_max, 1);
     for (size_t i = 0; extra && i < ldns_rr_list_rr_count(extra); i++)
         ldns_pkt_push_rr(reply, LDNS_SECTION_ADDITIONAL, ldns_rr_list_rr(extra, i));
     ldns_rr_list_free(extra);
@@ -458,7 +489,7 @@ static int answer_positive(ity_zone *zone, const ldns_pkt *query, ldns_pkt *up, 
                            size_t *outlen)
 {
     ldns_pkt *reply = base_reply(query, LDNS_RCODE_NOERROR, 1);
-    ldns_rr_list *answers = collect(up, LDNS_SECTION_ANSWER, zone->ttl_cap, 1);
+    ldns_rr_list *answers = collect(up, LDNS_SECTION_ANSWER, zone->ttl_min, zone->ttl_max, 1);
     if (!reply || !answers) {
         ldns_pkt_free(reply);
         ldns_rr_list_deep_free(answers);
@@ -482,7 +513,7 @@ static int answer_passthrough(ity_zone *zone, const ldns_pkt *query, ldns_pkt *u
     if (!reply)
         return -1;
     for (int s = 0; s < 3; s++) {
-        ldns_rr_list *rrs = collect(up, sections[s], zone->ttl_cap, 1);
+        ldns_rr_list *rrs = collect(up, sections[s], zone->ttl_min, zone->ttl_max, 1);
         for (size_t i = 0; rrs && i < ldns_rr_list_rr_count(rrs); i++)
             ldns_pkt_push_rr(reply, sections[s], ldns_rr_list_rr(rrs, i));
         ldns_rr_list_free(rrs);
@@ -591,7 +622,7 @@ int ity_answer(ity_config *cfg, const uint8_t *query, size_t query_length, uint8
         else if (rc < 0)
             rc = simple(parsed, LDNS_RCODE_SERVFAIL, 0, udp, NULL, 0, out, outlen);
     } else {
-        ldns_rr_list *answers = collect(upstream, LDNS_SECTION_ANSWER, zone->ttl_cap, 1);
+        ldns_rr_list *answers = collect(upstream, LDNS_SECTION_ANSWER, zone->ttl_min, zone->ttl_max, 1);
         int empty = !answers || ldns_rr_list_rr_count(answers) == 0;
         ldns_rr_list_deep_free(answers);
         if (empty)

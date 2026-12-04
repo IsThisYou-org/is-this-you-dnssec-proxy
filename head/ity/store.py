@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 from ity.errors import ItyError
-from ity.keys import KSK_FLAGS, ZSK_FLAGS, generate_p256
+from ity.keys import DNSSEC, KSK_FLAGS, ZSK_FLAGS, generate_key
 from ity.limits import (
     DEFAULT_DS_TTL,
     DEFAULT_RRSIG_VALIDITY,
@@ -25,6 +25,13 @@ from ity.limits import (
 from ity.names import canonical_ip, canonical_zone, check_token
 from ity.nginxmap import atomic_write, render_map
 from ity.rollover import KeyView, Step, Timing, ksk_step, require_step, zsk_step
+from ity.rrtypes import format_type_list
+
+_ZONE_COLUMNS = ("name, rrsig_validity, ttl_cap, ds_ttl, created, apex_types, below_apex_types, ttl_max, ttl_min")
+_DEFAULT_APEX = "default_apex_types"
+_DEFAULT_BELOW = "default_below_apex_types"
+_DEFAULT_TTL_MAX = "default_ttl_max"
+_DEFAULT_TTL_MIN = "default_ttl_min"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -43,7 +50,16 @@ CREATE TABLE IF NOT EXISTS zones (
     rrsig_validity INTEGER NOT NULL,
     ttl_cap INTEGER NOT NULL,
     ds_ttl INTEGER NOT NULL,
-    created INTEGER NOT NULL
+    created INTEGER NOT NULL,
+    apex_types TEXT,
+    below_apex_types TEXT,
+    ttl_max INTEGER,
+    ttl_min INTEGER
+);
+CREATE TABLE IF NOT EXISTS proxy_zones (
+    proxy_id INTEGER NOT NULL REFERENCES proxies(id) ON DELETE CASCADE,
+    zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
+    PRIMARY KEY (proxy_id, zone_id)
 );
 CREATE TABLE IF NOT EXISTS upstreams (
     id INTEGER PRIMARY KEY,
@@ -83,6 +99,10 @@ class Zone:
     ttl_cap: int
     ds_ttl: int
     created: int
+    apex_types: str | None = None
+    below_apex_types: str | None = None
+    ttl_max: int | None = None
+    ttl_min: int | None = None
 
 
 @dataclass(frozen=True)
@@ -190,6 +210,7 @@ class Store:
                 )
             except sqlite3.IntegrityError as exc:
                 raise ItyError(f"zone {zone} already exists") from exc
+            self._check_effective_ttl(conn, zone)
             self._bump(conn)
         return zone
 
@@ -199,17 +220,39 @@ class Store:
         rrsig_validity: int | None = None,
         ttl_cap: int | None = None,
         ds_ttl: int | None = None,
+        apex_types: list[str] | None = None,
+        below_apex_types: list[str] | None = None,
+        ttl_max: int | None = None,
+        ttl_min: int | None = None,
+        clear_apex_types: bool = False,
+        clear_below_apex_types: bool = False,
+        clear_ttl_max: bool = False,
+        clear_ttl_min: bool = False,
     ) -> None:
         zone = self.get_zone(name)
         rrsig = zone.rrsig_validity if rrsig_validity is None else rrsig_validity
         ttl = zone.ttl_cap if ttl_cap is None else ttl_cap
         parent = zone.ds_ttl if ds_ttl is None else ds_ttl
         check_timings(rrsig, ttl, parent)
+        _reject_both(clear_apex_types, apex_types is not None, "apex types")
+        _reject_both(clear_below_apex_types, below_apex_types is not None, "below-apex types")
+        _reject_both(clear_ttl_max, ttl_max is not None, "ttl max")
+        _reject_both(clear_ttl_min, ttl_min is not None, "ttl min")
+        apex = None if clear_apex_types else (
+            format_type_list(apex_types) if apex_types is not None else zone.apex_types)
+        below = None if clear_below_apex_types else (
+            format_type_list(below_apex_types) if below_apex_types is not None else zone.below_apex_types)
+        maximum = None if clear_ttl_max else (ttl_max if ttl_max is not None else zone.ttl_max)
+        minimum = None if clear_ttl_min else (ttl_min if ttl_min is not None else zone.ttl_min)
+        _check_ttl_number(maximum, "ttl max")
+        _check_ttl_number(minimum, "ttl min")
         with self._tx(True) as conn:
             conn.execute(
-                "UPDATE zones SET rrsig_validity = ?, ttl_cap = ?, ds_ttl = ? WHERE name = ?",
-                (rrsig, ttl, parent, zone.name),
+                "UPDATE zones SET rrsig_validity = ?, ttl_cap = ?, ds_ttl = ?, apex_types = ?, "
+                "below_apex_types = ?, ttl_max = ?, ttl_min = ? WHERE name = ?",
+                (rrsig, ttl, parent, apex, below, maximum, minimum, zone.name),
             )
+            self._check_effective_ttl(conn, zone.name)
             self._bump(conn)
 
     def remove_zone(self, name: str) -> None:
@@ -222,15 +265,14 @@ class Store:
 
     def list_zones(self) -> list[Zone]:
         with self._tx(False) as conn:
-            rows = conn.execute(
-                "SELECT name, rrsig_validity, ttl_cap, ds_ttl, created FROM zones ORDER BY name").fetchall()
+            rows = conn.execute(f"SELECT {_ZONE_COLUMNS} FROM zones ORDER BY name").fetchall()
         return [_zone(row) for row in rows]
 
     def get_zone(self, name: str) -> Zone:
         zone = canonical_zone(name)
         with self._tx(False) as conn:
             row = conn.execute(
-                "SELECT name, rrsig_validity, ttl_cap, ds_ttl, created FROM zones WHERE name = ?",
+                f"SELECT {_ZONE_COLUMNS} FROM zones WHERE name = ?",
                 (zone, ),
             ).fetchone()
         if row is None:
@@ -277,8 +319,8 @@ class Store:
 
     def generate_keys(self, name: str) -> None:
         zone = self.get_zone(name)
-        private_k, public_k = generate_p256()
-        private_z, public_z = generate_p256()
+        private_k, public_k = generate_key()
+        private_z, public_z = generate_key()
         with self._tx(True) as conn:
             zone_id = self._zone_id(conn, zone.name)
             existing = conn.execute("SELECT COUNT(*) AS n FROM keys WHERE zone_id = ?", (zone_id, )).fetchone()
@@ -319,12 +361,86 @@ class Store:
     def ksk_finish(self, name: str, force: bool = False) -> None:
         self._with_zone_keys(name, lambda conn, zone, keys: self._ksk_finish(conn, zone, keys, force))
 
-    def snapshot(self) -> tuple[int, int, dict]:
+    def snapshot(self, proxy_ip: str | None = None) -> tuple[int, int, dict]:
         with self._tx(False) as conn:
             generation = int(self._meta(conn, "generation", "0"))
             updated = int(self._meta(conn, "updated", "0"))
-            document = {"generation": generation, "zones": self._served_zones(conn)}
+            allowed = None if proxy_ip is None else self._proxy_zone_ids(conn, canonical_ip(proxy_ip))
+            document = {"generation": generation, "zones": self._served_zones(conn, allowed)}
+            defaults = _defaults_json(conn)
+            if defaults:
+                document["defaults"] = defaults
         return generation, updated, document
+
+    def show_defaults(self) -> dict:
+        with self._tx(False) as conn:
+            return _defaults_row(conn)
+
+    def set_defaults(
+        self,
+        apex_types: list[str] | None = None,
+        below_apex_types: list[str] | None = None,
+        ttl_max: int | None = None,
+        ttl_min: int | None = None,
+        clear_apex_types: bool = False,
+        clear_below_apex_types: bool = False,
+        clear_ttl_max: bool = False,
+        clear_ttl_min: bool = False,
+    ) -> None:
+        _reject_both(clear_apex_types, apex_types is not None, "apex types")
+        _reject_both(clear_below_apex_types, below_apex_types is not None, "below-apex types")
+        _reject_both(clear_ttl_max, ttl_max is not None, "ttl max")
+        _reject_both(clear_ttl_min, ttl_min is not None, "ttl min")
+        _check_ttl_number(ttl_max, "ttl max")
+        _check_ttl_number(ttl_min, "ttl min")
+        with self._tx(True) as conn:
+            _store_default(conn, _DEFAULT_APEX, clear_apex_types,
+                           None if apex_types is None else format_type_list(apex_types))
+            _store_default(conn, _DEFAULT_BELOW, clear_below_apex_types,
+                           None if below_apex_types is None else format_type_list(below_apex_types))
+            _store_default(conn, _DEFAULT_TTL_MAX, clear_ttl_max, None if ttl_max is None else str(ttl_max))
+            _store_default(conn, _DEFAULT_TTL_MIN, clear_ttl_min, None if ttl_min is None else str(ttl_min))
+            current = _defaults_row(conn)
+            if current["ttl_min"] is not None and current["ttl_max"] is not None and current["ttl_min"] > current[
+                    "ttl_max"]:
+                raise ItyError("default ttl min must not exceed ttl max")
+            for zone in conn.execute(f"SELECT {_ZONE_COLUMNS} FROM zones").fetchall():
+                self._check_effective_ttl(conn, zone["name"])
+            self._bump(conn)
+
+    def proxy_zones(self, ip: str) -> list[str] | None:
+        """None when the proxy serves every zone."""
+        canonical = canonical_ip(ip)
+        with self._tx(False) as conn:
+            proxy = conn.execute("SELECT id FROM proxies WHERE ip = ?", (canonical, )).fetchone()
+            if proxy is None:
+                raise ItyError(f"no proxy {canonical}")
+            rows = conn.execute(
+                "SELECT zones.name FROM proxy_zones JOIN zones ON zones.id = proxy_zones.zone_id "
+                "WHERE proxy_zones.proxy_id = ? ORDER BY zones.name",
+                (proxy["id"], ),
+            ).fetchall()
+        if not rows:
+            return None
+        return [row["name"] for row in rows]
+
+    def set_proxy_zones(self, ip: str, names: list[str]) -> None:
+        """Replace the proxy's zone list. An empty list serves every zone."""
+        canonical = canonical_ip(ip)
+        wanted = [canonical_zone(name) for name in names]
+        if len(wanted) != len(set(wanted)):
+            raise ItyError("zone list repeats a name")
+        with self._tx(True) as conn:
+            proxy = conn.execute("SELECT id FROM proxies WHERE ip = ?", (canonical, )).fetchone()
+            if proxy is None:
+                raise ItyError(f"no proxy {canonical}")
+            conn.execute("DELETE FROM proxy_zones WHERE proxy_id = ?", (proxy["id"], ))
+            for name in wanted:
+                zone = conn.execute("SELECT id FROM zones WHERE name = ?", (name, )).fetchone()
+                if zone is None:
+                    raise ItyError(f"no zone {name}")
+                conn.execute("INSERT INTO proxy_zones (proxy_id, zone_id) VALUES (?, ?)", (proxy["id"], zone["id"]))
+            self._bump(conn)
 
     def write_nginx_map(self) -> None:
         """Write the nginx include once. Proxy changes apply on the next start."""
@@ -336,7 +452,7 @@ class Store:
     def _zsk_start(self, conn: sqlite3.Connection, zone: Zone, keys: list[Key]) -> None:
         timing = _timing(zone)
         require_step("ZSK", zsk_step([key.view() for key in keys], timing), "zsk start", self._now(), False)
-        private_b, public_b = generate_p256()
+        private_b, public_b = generate_key()
         self._insert_key(conn,
                          self._zone_id(conn, zone.name),
                          "zsk",
@@ -366,7 +482,7 @@ class Store:
     def _ksk_start(self, conn: sqlite3.Connection, zone: Zone, keys: list[Key]) -> None:
         timing = _timing(zone)
         require_step("KSK", ksk_step([key.view() for key in keys], timing), "ksk start", self._now(), False)
-        private_b, public_b = generate_p256()
+        private_b, public_b = generate_key()
         self._insert_key(conn,
                          self._zone_id(conn, zone.name),
                          "ksk",
@@ -395,7 +511,7 @@ class Store:
         zone_name = canonical_zone(name)
         with self._tx(True) as conn:
             row = conn.execute(
-                "SELECT name, rrsig_validity, ttl_cap, ds_ttl, created FROM zones WHERE name = ?",
+                f"SELECT {_ZONE_COLUMNS} FROM zones WHERE name = ?",
                 (zone_name, ),
             ).fetchone()
             if row is None:
@@ -405,10 +521,21 @@ class Store:
             fn(conn, zone, keys)
             self._bump(conn)
 
-    def _served_zones(self, conn: sqlite3.Connection) -> list[dict]:
+    def _proxy_zone_ids(self, conn: sqlite3.Connection, ip: str) -> set[int] | None:
+        proxy = conn.execute("SELECT id FROM proxies WHERE ip = ?", (ip, )).fetchone()
+        if proxy is None:
+            return None
+        rows = conn.execute("SELECT zone_id FROM proxy_zones WHERE proxy_id = ?", (proxy["id"], )).fetchall()
+        if not rows:
+            return None
+        return {row["zone_id"] for row in rows}
+
+    def _served_zones(self, conn: sqlite3.Connection, allowed: set[int] | None) -> list[dict]:
         zones = []
-        rows = conn.execute("SELECT id, name, rrsig_validity, ttl_cap FROM zones ORDER BY name").fetchall()
+        rows = conn.execute(f"SELECT id, {_ZONE_COLUMNS} FROM zones ORDER BY name").fetchall()
         for row in rows:
+            if allowed is not None and row["id"] not in allowed:
+                continue
             keys = self._keys(conn, row["id"])
             upstreams = conn.execute(
                 "SELECT address, port FROM upstreams WHERE zone_id = ? ORDER BY address, port",
@@ -421,7 +548,7 @@ class Store:
                 continue
             if not upstreams:
                 continue
-            zones.append({
+            document = {
                 "name": row["name"],
                 "rrsig_validity": row["rrsig_validity"],
                 "ttl_cap": row["ttl_cap"],
@@ -430,8 +557,24 @@ class Store:
                     "port": item["port"]
                 } for item in upstreams],
                 "keys": [_key_json(key) for key in published],
-            })
+            }
+            _put_optional(document, row)
+            zones.append(document)
         return zones
+
+    def _check_effective_ttl(self, conn: sqlite3.Connection, name: str) -> None:
+        row = conn.execute(f"SELECT {_ZONE_COLUMNS} FROM zones WHERE name = ?", (name, )).fetchone()
+        defaults = _defaults_row(conn)
+        maximum = row["ttl_max"]
+        if maximum is None:
+            maximum = defaults["ttl_max"] if defaults["ttl_max"] is not None else row["ttl_cap"]
+        minimum = row["ttl_min"]
+        if minimum is None:
+            minimum = defaults["ttl_min"] if defaults["ttl_min"] is not None else 0
+        if minimum > maximum:
+            raise ItyError(f"{name} ttl min must not exceed ttl max")
+        if maximum + INCEPTION_SKEW > row["rrsig_validity"]:
+            raise ItyError(f"{name} ttl max plus the fixed 300s clock skew must not exceed RRSIG validity")
 
     def _keys(self, conn: sqlite3.Connection, zone_id: int) -> list[Key]:
         rows = conn.execute(
@@ -495,10 +638,16 @@ class Store:
             conn.executescript(_SCHEMA)
             found = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
             if found is None:
-                self._set_meta(conn, "schema", "1")
+                self._set_meta(conn, "schema", "2")
                 self._set_meta(conn, "generation", "0")
                 self._set_meta(conn, "updated", "0")
-            elif found["value"] != "1":
+            elif found["value"] == "1":
+                conn.execute("ALTER TABLE zones ADD COLUMN apex_types TEXT")
+                conn.execute("ALTER TABLE zones ADD COLUMN below_apex_types TEXT")
+                conn.execute("ALTER TABLE zones ADD COLUMN ttl_max INTEGER")
+                conn.execute("ALTER TABLE zones ADD COLUMN ttl_min INTEGER")
+                self._set_meta(conn, "schema", "2")
+            elif found["value"] != "2":
                 raise ItyError(f"unsupported database schema {found['value']}")
         finally:
             conn.close()
@@ -563,7 +712,92 @@ def _zone(row: sqlite3.Row) -> Zone:
         ttl_cap=row["ttl_cap"],
         ds_ttl=row["ds_ttl"],
         created=row["created"],
+        apex_types=row["apex_types"],
+        below_apex_types=row["below_apex_types"],
+        ttl_max=row["ttl_max"],
+        ttl_min=row["ttl_min"],
     )
+
+
+def _reject_both(clearing: bool, setting: bool, label: str) -> None:
+    if clearing and setting:
+        raise ItyError(f"cannot set and clear {label} together")
+
+
+def _check_ttl_number(value: int | None, label: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= TTL_MAX:
+        raise ItyError(f"{label} must be 0-{TTL_MAX} seconds")
+
+
+def _optional_meta(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key, )).fetchone()
+    if row is None:
+        return None
+    return row["value"]
+
+
+def _store_default(conn: sqlite3.Connection, key: str, clear: bool, value: str | None) -> None:
+    if clear:
+        conn.execute("DELETE FROM meta WHERE key = ?", (key, ))
+        return
+    if value is None:
+        return
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def _defaults_json(conn: sqlite3.Connection) -> dict:
+    row = _defaults_row(conn)
+    document = {}
+    apex = _types_out(row["apex_types"])
+    below = _types_out(row["below_apex_types"])
+    if apex is not None:
+        document["apex_types"] = apex
+    if below is not None:
+        document["below_apex_types"] = below
+    if row["ttl_max"] is not None:
+        document["ttl_max"] = row["ttl_max"]
+    if row["ttl_min"] is not None:
+        document["ttl_min"] = row["ttl_min"]
+    return document
+
+
+def _defaults_row(conn: sqlite3.Connection) -> dict:
+    apex = _optional_meta(conn, _DEFAULT_APEX)
+    below = _optional_meta(conn, _DEFAULT_BELOW)
+    maximum = _optional_meta(conn, _DEFAULT_TTL_MAX)
+    minimum = _optional_meta(conn, _DEFAULT_TTL_MIN)
+    return {
+        "apex_types": apex,
+        "below_apex_types": below,
+        "ttl_max": None if maximum is None else int(maximum),
+        "ttl_min": None if minimum is None else int(minimum),
+    }
+
+
+def _types_out(stored: str | None) -> list[str] | None:
+    if stored is None:
+        return None
+    if stored == "":
+        return []
+    return stored.split(",")
+
+
+def _put_optional(document: dict, row: sqlite3.Row) -> None:
+    apex = _types_out(row["apex_types"])
+    below = _types_out(row["below_apex_types"])
+    if apex is not None:
+        document["apex_types"] = apex
+    if below is not None:
+        document["below_apex_types"] = below
+    if row["ttl_max"] is not None:
+        document["ttl_max"] = row["ttl_max"]
+    if row["ttl_min"] is not None:
+        document["ttl_min"] = row["ttl_min"]
 
 
 def _pair(keys: list[Key]) -> tuple[Key, Key]:
@@ -576,7 +810,7 @@ def _key_json(key: Key) -> dict:
         "role": key.role,
         "active": key.active,
         "flags": key.flags,
-        "algorithm": 13,
+        "algorithm": DNSSEC.number,
         "private": key.private_b64,
         "public": key.public_b64,
         "created": key.created,

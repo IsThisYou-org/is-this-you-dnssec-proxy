@@ -8,8 +8,9 @@ import sys
 import time
 
 from ity.errors import ItyError, TooEarly
-from ity.keys import decode_public, ds_sha256
+from ity.keys import DNSSEC, decode_public, dnskey_rdata, ds_records, key_tag
 from ity.limits import DEFAULT_DS_TTL, DEFAULT_RRSIG_VALIDITY, DEFAULT_TTL_CAP
+from ity.rrtypes import parse_type_list
 from ity.store import Key, Store
 
 _DEFAULT_DB = "/opt/data/ity.sqlite"
@@ -47,6 +48,10 @@ def _parser() -> argparse.ArgumentParser:
     rm_p = proxy_sub.add_parser("remove")
     rm_p.add_argument("ip")
     proxy_sub.add_parser("list")
+    zones_p = proxy_sub.add_parser("zones")
+    zones_p.add_argument("ip")
+    zones_p.add_argument("zone", nargs="*")
+    zones_p.add_argument("--all", action="store_true", help="serve every zone")
 
     zone = sub.add_parser("zone")
     zone_sub = zone.add_subparsers(dest="action", required=True)
@@ -60,6 +65,14 @@ def _parser() -> argparse.ArgumentParser:
     tune.add_argument("--rrsig-validity", type=int)
     tune.add_argument("--ttl-cap", type=int)
     tune.add_argument("--ds-ttl", type=int)
+    tune.add_argument("--apex-types", help="comma-separated types at the apex, or empty")
+    tune.add_argument("--below-apex-types", help="comma-separated types below the apex, or empty")
+    tune.add_argument("--ttl-max", type=int)
+    tune.add_argument("--ttl-min", type=int)
+    tune.add_argument("--clear-apex-types", action="store_true")
+    tune.add_argument("--clear-below-apex-types", action="store_true")
+    tune.add_argument("--clear-ttl-max", action="store_true")
+    tune.add_argument("--clear-ttl-min", action="store_true")
     rm_z = zone_sub.add_parser("remove")
     rm_z.add_argument("name")
     zone_sub.add_parser("list")
@@ -83,6 +96,19 @@ def _parser() -> argparse.ArgumentParser:
     gen.add_argument("zone")
     listing = key_sub.add_parser("list")
     listing.add_argument("zone")
+
+    defaults = sub.add_parser("defaults")
+    defaults_sub = defaults.add_subparsers(dest="action", required=True)
+    defaults_sub.add_parser("show")
+    set_d = defaults_sub.add_parser("set")
+    set_d.add_argument("--apex-types")
+    set_d.add_argument("--below-apex-types")
+    set_d.add_argument("--ttl-max", type=int)
+    set_d.add_argument("--ttl-min", type=int)
+    set_d.add_argument("--clear-apex-types", action="store_true")
+    set_d.add_argument("--clear-below-apex-types", action="store_true")
+    set_d.add_argument("--clear-ttl-max", action="store_true")
+    set_d.add_argument("--clear-ttl-min", action="store_true")
 
     ds = sub.add_parser("ds")
     ds.add_argument("zone")
@@ -125,14 +151,45 @@ def _dispatch(args: argparse.Namespace) -> None:
     elif command == "proxy" and action == "list":
         for proxy in store.list_proxies():
             print(f"{proxy.ip} token={proxy.token} created={_stamp(proxy.created)}")
+    elif command == "proxy" and action == "zones":
+        _proxy_zones(store, args)
     elif command == "zone" and action == "add":
         name = store.add_zone(args.name, args.rrsig_validity, args.ttl_cap, args.ds_ttl)
         print(f"added zone {name}")
     elif command == "zone" and action == "tune":
-        if args.rrsig_validity is None and args.ttl_cap is None and args.ds_ttl is None:
-            raise ItyError("zone tune needs at least one of --rrsig-validity, --ttl-cap, --ds-ttl")
-        store.tune_zone(args.name, args.rrsig_validity, args.ttl_cap, args.ds_ttl)
+        if not _tune_requested(args):
+            raise ItyError("zone tune needs at least one change")
+        store.tune_zone(
+            args.name,
+            args.rrsig_validity,
+            args.ttl_cap,
+            args.ds_ttl,
+            apex_types=None if args.apex_types is None else parse_type_list(args.apex_types),
+            below_apex_types=None if args.below_apex_types is None else parse_type_list(args.below_apex_types),
+            ttl_max=args.ttl_max,
+            ttl_min=args.ttl_min,
+            clear_apex_types=args.clear_apex_types,
+            clear_below_apex_types=args.clear_below_apex_types,
+            clear_ttl_max=args.clear_ttl_max,
+            clear_ttl_min=args.clear_ttl_min,
+        )
         print(f"updated {store.get_zone(args.name).name}")
+    elif command == "defaults" and action == "show":
+        print(_format_defaults(store), end="")
+    elif command == "defaults" and action == "set":
+        if not _tune_requested(args):
+            raise ItyError("defaults set needs at least one change")
+        store.set_defaults(
+            apex_types=None if args.apex_types is None else parse_type_list(args.apex_types),
+            below_apex_types=None if args.below_apex_types is None else parse_type_list(args.below_apex_types),
+            ttl_max=args.ttl_max,
+            ttl_min=args.ttl_min,
+            clear_apex_types=args.clear_apex_types,
+            clear_below_apex_types=args.clear_below_apex_types,
+            clear_ttl_max=args.clear_ttl_max,
+            clear_ttl_min=args.clear_ttl_min,
+        )
+        print(_format_defaults(store), end="")
     elif command == "zone" and action == "remove":
         store.remove_zone(args.name)
         print(f"removed zone {args.name}")
@@ -170,10 +227,10 @@ def _dispatch(args: argparse.Namespace) -> None:
         print("new KSK is signing the DNSKEY RRset alongside the previous KSK")
     elif command == "ksk" and action == "ds-submitted":
         store.ksk_ds_submitted(args.zone, force=args.force)
-        print("recorded that the new DS is at the parent")
+        print("recorded that the new DS records are at the parent")
     elif command == "ksk" and action == "finish":
         store.ksk_finish(args.zone, force=args.force)
-        print("removed the previous KSK; remove its DS from the parent")
+        print("removed the previous KSK; remove its DS records from the parent")
     else:
         raise ItyError("unknown command")
 
@@ -184,6 +241,10 @@ def _print_show(store: Store, name: str) -> None:
     print(f"rrsig_validity: {zone.rrsig_validity}")
     print(f"ttl_cap: {zone.ttl_cap}")
     print(f"ds_ttl: {zone.ds_ttl}")
+    print(f"apex_types: {_shown_types(zone.apex_types)}")
+    print(f"below_apex_types: {_shown_types(zone.below_apex_types)}")
+    print(f"ttl_max: {_shown_ttl(zone.ttl_max)}")
+    print(f"ttl_min: {_shown_ttl(zone.ttl_min)}")
     print("upstreams:")
     upstreams = store.list_upstreams(name)
     if not upstreams:
@@ -210,7 +271,8 @@ def _print_keys(store: Store, name: str) -> None:
         print(f"    activated={_stamp(key.activated)} retired={_stamp(key.retired)} removed={_stamp(key.removed)}")
         if key.role == "ksk":
             print(f"    ds_at_parent={_stamp(key.ds_at_parent)}")
-            tag, _digest = ds_sha256(store.get_zone(name).name, key.flags, decode_public(key.public_b64))
+            public = decode_public(key.public_b64)
+            tag = key_tag(dnskey_rdata(key.flags, public))
             print(f"    keytag={tag}")
 
 
@@ -241,16 +303,20 @@ def _format_ds(store: Store, name: str) -> str:
     if not keys:
         return f"{zone.name} has no published KSK\n"
     ordered = sorted(keys, key=lambda key: (key.created, key.id))
-    lines = []
+    digest_list = ", ".join(f"{digest.number} {digest.name}" for digest in DNSSEC.digests)
+    lines = [f"; DNSSEC algorithm {DNSSEC.number}, DS digests {digest_list}"]
     for key in ordered:
-        tag, digest = ds_sha256(zone.name, key.flags, decode_public(key.public_b64))
         note = _ds_note(key, ordered)
-        lines.append(f"{zone.name} IN DS {tag} 13 2 {digest}{note}")
+        public = decode_public(key.public_b64)
+        for record in ds_records(zone.name, key.flags, public):
+            lines.append(f"{zone.name} IN DS {record.key_tag} {DNSSEC.number} "
+                         f"{record.digest_type} {record.digest}{note}")
     status = store.zone_status(name).ksk
     if status.phase == "double-sign":
-        lines.append("add the new DS at the parent and keep the previous DS, then run: ksk ds-submitted")
+        lines.append(
+            "add the new DS records at the parent and keep the previous DS records, then run: ksk ds-submitted")
     elif status.phase == "ds-submitted":
-        lines.append("after the parent DS TTL, run: ksk finish, then remove the previous DS")
+        lines.append("after the parent DS TTL, run: ksk finish, then remove the previous DS records")
     return "\n".join(lines) + "\n"
 
 
@@ -258,10 +324,67 @@ def _ds_note(key: Key, ordered: list[Key]) -> str:
     if len(ordered) < 2:
         return ""
     if key.id == ordered[-1].id and key.ds_at_parent is None:
-        return "  ; new KSK, add this DS at the parent and keep the previous DS"
+        return "  ; new KSK, add these DS records at the parent and keep the previous DS records"
     if key.id == ordered[-1].id:
-        return "  ; new KSK, DS submitted at the parent"
-    return "  ; previous KSK, keep this DS until the key is removed"
+        return "  ; new KSK, DS records submitted at the parent"
+    return "  ; previous KSK, keep these DS records until the key is removed"
+
+
+def _proxy_zones(store: Store, args: argparse.Namespace) -> None:
+    if args.all and args.zone:
+        raise ItyError("pass zone names or --all, not both")
+    if args.all:
+        store.set_proxy_zones(args.ip, [])
+        print(f"{args.ip} serves every zone")
+        return
+    if args.zone:
+        store.set_proxy_zones(args.ip, args.zone)
+    names = store.proxy_zones(args.ip)
+    if names is None:
+        print(f"{args.ip} serves every zone")
+    else:
+        print(f"{args.ip} serves {', '.join(names)}")
+
+
+def _tune_requested(args: argparse.Namespace) -> bool:
+    return any((
+        getattr(args, "rrsig_validity", None) is not None,
+        getattr(args, "ttl_cap", None) is not None,
+        getattr(args, "ds_ttl", None) is not None,
+        args.apex_types is not None,
+        args.below_apex_types is not None,
+        args.ttl_max is not None,
+        args.ttl_min is not None,
+        args.clear_apex_types,
+        args.clear_below_apex_types,
+        args.clear_ttl_max,
+        args.clear_ttl_min,
+    ))
+
+
+def _format_defaults(store: Store) -> str:
+    current = store.show_defaults()
+    lines = [
+        f"apex_types: {_shown_types(current['apex_types'])}",
+        f"below_apex_types: {_shown_types(current['below_apex_types'])}",
+        f"ttl_max: {_shown_ttl(current['ttl_max'])}",
+        f"ttl_min: {_shown_ttl(current['ttl_min'])}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _shown_types(stored: str | None) -> str:
+    if stored is None:
+        return "inherit"
+    if stored == "":
+        return "(none)"
+    return stored
+
+
+def _shown_ttl(value: int | None) -> str:
+    if value is None:
+        return "inherit"
+    return str(value)
 
 
 def _stamp(value: int | None) -> str:

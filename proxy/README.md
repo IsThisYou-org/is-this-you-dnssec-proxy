@@ -2,9 +2,11 @@
 
 Do53 front end. It forwards each query to the zone's unsigned authoritative
 server, keeps that server's TTLs (capped), and DNSSEC-signs the answer.
-ECDSA P-256 (algorithm 13). The KSK signs the DNSKEY RRset. One ZSK signs
-everything else. Extra ZSKs may be published and not signing, and more than
-one KSK may sign DNSKEY, as the head end directs during rollover.
+ECDSA P-384 with SHA-384 (DNSSEC algorithm 14, RFC 6605). The KSK and the
+ZSK use that same algorithm. The KSK signs the DNSKEY RRset. One ZSK signs
+everything else. Signatures are 96 octets, r then s. Extra ZSKs may be
+published and not signing, and more than one KSK may sign DNSKEY, as the
+head end directs during rollover.
 
 Keys and config live only in memory. Nothing under `/opt/data` is a key.
 
@@ -67,14 +69,19 @@ TTL cap, upstreams, and keys come from the head end, not from the environment.
 
 ## What it signs
 
-Positive answers are signed with the active ZSK. TTLs from the upstream are
-kept when they are already under the zone cap, and lowered to the cap when
-they are not. The SOA MINIMUM is capped the same way, so a negative answer
-cannot be cached longer than the cap. RRSIG inception is fixed 300 seconds
-in the past; the signature lifetime is the zone's `rrsig_validity`.
+Positive answers are signed with the active ZSK. Each record TTL, including
+the SOA MINIMUM and the TTL copied onto an NSEC, is clamped to the zone's
+resolved minimum and maximum. The maximum is `ttl_max` on the zone, then
+`ttl_max` in the config `defaults`, then the zone's `ttl_cap`. The minimum
+is `ttl_min` in that same order, and there is no minimum when both are
+omitted, so a TTL is not raised. RRSIG inception is fixed 300 seconds in
+the past; the signature lifetime is the zone's `rrsig_validity`. The
+resolved maximum plus that 300 seconds must not exceed the RRSIG lifetime.
 
-DNSKEY queries at the apex are answered from the configured keys and signed
-by every active KSK. They are not forwarded.
+DNSKEY queries at the apex are answered from the configured keys, at the
+resolved maximum TTL, and signed by every active KSK. They are not forwarded.
+Delegation NS is not signed. DS at the cut is signed, and so is the NSEC
+that proves there is no DS.
 
 ## Compact denial (RFC 9824)
 
@@ -86,10 +93,12 @@ single zero octet, and the type bitmap is only RRSIG, NSEC, and NXNAME (type
 rcode NXDOMAIN. Without DO, the original NXDOMAIN is passed through unsigned.
 
 A name that exists but lacks the type uses the same minimal NSEC shape
-without NXNAME. The proxy does not hold the zone, so that bitmap lists
-ordinary types 1–1023 except the queried type and the meta-type range,
-instead of the exact set stored at the name. That stops one denial from
-claiming other types are absent. Unsigned delegations get the RFC 9824
+without NXNAME. The bitmap is the zone's `apex_types` or
+`below_apex_types` (zone value, then the config `defaults`), plus RRSIG
+and NSEC, without the queried type. When neither list is set, the bitmap
+is every ordinary type from 1 to 1023 except the queried type and the
+meta-type range, so one proof cannot deny a type the upstream might still
+hold. Unsigned delegations get the RFC 9824
 next-name (a zero octet appended to the first label) and an NS NSEC with no
 DS bit. An explicit NXNAME query is FORMERR.
 
@@ -101,7 +110,7 @@ A dnsdist packet cache in front counts each answer's TTL down. It does not
 raise a TTL unless `minTTL` is set. `maxTTL` only lowers one, so it is not
 the setting that can outlive a signature.
 
-Do not set `minTTL` above the proxy's per-zone TTL cap, and keep it well
+Do not set `minTTL` above the proxy's resolved TTL maximum, and keep it well
 under the RRSIG validity. Do not serve stale cache entries (`staleTTL`, or
 `setStaleCacheEntriesTTL`). Either of those can replay an expired signature
 or denial.
