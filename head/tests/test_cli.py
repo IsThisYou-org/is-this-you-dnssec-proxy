@@ -29,7 +29,10 @@ def test_ds_output(store, capsys):
     assert main(["--db", store.path, "ds", "example.com"]) == 0
     out = capsys.readouterr().out
     assert "example.com. IN DS " in out
-    assert " 13 2 " in out
+    assert "algorithm 14" in out
+    assert " 14 2 " in out
+    assert " 14 4 " in out
+    assert out.index(" 14 2 ") < out.index(" 14 4 ")
 
 
 def test_ksk_ds_lines_name_the_new_key(store, capsys):
@@ -38,6 +41,6 @@ def test_ksk_ds_lines_name_the_new_key(store, capsys):
     capsys.readouterr()
     assert main(["--db", store.path, "ds", "example.com"]) == 0
     out = capsys.readouterr().out
-    assert out.count("IN DS") == 2
-    assert "add this DS at the parent" in out
-    assert "keep the previous DS" in out
+    assert out.count("IN DS") == 4
+    assert "add these DS records at the parent" in out
+    assert "keep the previous DS records" in out

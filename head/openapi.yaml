@@ -240,7 +240,7 @@ components:
         The current document. Body bytes are pretty-printed JSON with sorted
         object keys and a trailing newline. The example key material is the
         base64 of zero bytes, to show the shape. The server generates real
-        P-256 keys and does not emit zeros.
+        P-384 keys and does not emit zeros.
       headers:
         Content-Type:
           $ref: "#/components/headers/JsonContentType"
@@ -262,22 +262,22 @@ components:
               - keys:
                   - activated: 1700000000
                     active: true
-                    algorithm: 13
+                    algorithm: 14
                     created: 1700000000
                     flags: 256
-                    private: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-                    public: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+                    private: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+                    public: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
                     published: 1700000000
                     removed: null
                     retired: null
                     role: zsk
                   - activated: 1700000000
                     active: true
-                    algorithm: 13
+                    algorithm: 14
                     created: 1700000000
                     flags: 257
-                    private: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-                    public: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+                    private: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+                    public: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
                     published: 1700000000
                     removed: null
                     retired: null
@@ -465,17 +465,19 @@ components:
           description: 257 for a KSK and 256 for a ZSK, as written with the key.
         algorithm:
           type: integer
-          const: 13
-          description: ECDSA P-256. The serializer always writes 13.
+          const: 14
+          description: >
+            ECDSA P-384 with SHA-384 (RFC 6605). The serializer always
+            writes 14. The KSK and the ZSK use this same algorithm.
         private:
           type: string
           description: >
-            Standard base64, with padding, of the 32-byte big-endian ECDSA
-            P-256 private scalar.
+            Standard base64, with padding, of the 48-byte big-endian ECDSA
+            P-384 private scalar.
         public:
           type: string
           description: >
-            Standard base64, with padding, of the 64-byte X||Y public key
+            Standard base64, with padding, of the 96-byte X||Y public key
             used in the DNSKEY RDATA.
         created:
           type: integer

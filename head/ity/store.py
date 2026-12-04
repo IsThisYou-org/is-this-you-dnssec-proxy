@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 from ity.errors import ItyError
-from ity.keys import KSK_FLAGS, ZSK_FLAGS, generate_p256
+from ity.keys import DNSSEC, KSK_FLAGS, ZSK_FLAGS, generate_key
 from ity.limits import (
     DEFAULT_DS_TTL,
     DEFAULT_RRSIG_VALIDITY,
@@ -277,8 +277,8 @@ class Store:
 
     def generate_keys(self, name: str) -> None:
         zone = self.get_zone(name)
-        private_k, public_k = generate_p256()
-        private_z, public_z = generate_p256()
+        private_k, public_k = generate_key()
+        private_z, public_z = generate_key()
         with self._tx(True) as conn:
             zone_id = self._zone_id(conn, zone.name)
             existing = conn.execute("SELECT COUNT(*) AS n FROM keys WHERE zone_id = ?", (zone_id, )).fetchone()
@@ -336,7 +336,7 @@ class Store:
     def _zsk_start(self, conn: sqlite3.Connection, zone: Zone, keys: list[Key]) -> None:
         timing = _timing(zone)
         require_step("ZSK", zsk_step([key.view() for key in keys], timing), "zsk start", self._now(), False)
-        private_b, public_b = generate_p256()
+        private_b, public_b = generate_key()
         self._insert_key(conn,
                          self._zone_id(conn, zone.name),
                          "zsk",
@@ -366,7 +366,7 @@ class Store:
     def _ksk_start(self, conn: sqlite3.Connection, zone: Zone, keys: list[Key]) -> None:
         timing = _timing(zone)
         require_step("KSK", ksk_step([key.view() for key in keys], timing), "ksk start", self._now(), False)
-        private_b, public_b = generate_p256()
+        private_b, public_b = generate_key()
         self._insert_key(conn,
                          self._zone_id(conn, zone.name),
                          "ksk",
@@ -576,7 +576,7 @@ def _key_json(key: Key) -> dict:
         "role": key.role,
         "active": key.active,
         "flags": key.flags,
-        "algorithm": 13,
+        "algorithm": DNSSEC.number,
         "private": key.private_b64,
         "public": key.public_b64,
         "created": key.created,

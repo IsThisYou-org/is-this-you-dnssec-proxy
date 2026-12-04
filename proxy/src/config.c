@@ -240,8 +240,8 @@ static int load_config(const char *text, size_t length, ity_config **out, char *
             size_t pub_len = 0;
             if (!role || !active || !flags || !algorithm || !priv || !pub)
                 goto fail;
-            if (algorithm->integer != ITY_ALGO) {
-                snprintf(err, errlen, "zone %s key is not algorithm 13", dst->name);
+            if (algorithm->integer != ity_dnssec.number) {
+                snprintf(err, errlen, "zone %s key is not algorithm %u", dst->name, ity_dnssec.number);
                 goto fail;
             }
             int ksk = strcmp(role->string, "ksk") == 0;
@@ -249,8 +249,8 @@ static int load_config(const char *text, size_t length, ity_config **out, char *
                 snprintf(err, errlen, "zone %s has a bad key role", dst->name);
                 goto fail;
             }
-            if (ity_b64_decode(priv->string, &priv_raw, &priv_len) != 0 || priv_len != 32 ||
-                ity_b64_decode(pub->string, &pub_raw, &pub_len) != 0 || pub_len != 64) {
+            if (ity_b64_decode(priv->string, &priv_raw, &priv_len) != 0 || priv_len != ity_dnssec.scalar_octets ||
+                ity_b64_decode(pub->string, &pub_raw, &pub_len) != 0 || pub_len != ity_dnssec.scalar_octets * 2) {
                 free(priv_raw);
                 free(pub_raw);
                 snprintf(err, errlen, "zone %s key material is the wrong size", dst->name);
@@ -261,7 +261,8 @@ static int load_config(const char *text, size_t length, ity_config **out, char *
             dst->keys[ki].flags = (uint16_t)flags->integer;
             if (activated && activated->type == ITY_JSON_INT && activated->integer > 0)
                 dst->keys[ki].activated = (uint32_t)activated->integer;
-            dst->keys[ki].key = ity_key_from_raw(priv_raw, pub_raw, dst->keys[ki].flags, dst->apex);
+            dst->keys[ki].key =
+                ity_key_from_raw(priv_raw, priv_len, pub_raw, pub_len, dst->keys[ki].flags, dst->apex);
             explicit_bzero(priv_raw, priv_len);
             free(priv_raw);
             free(pub_raw);

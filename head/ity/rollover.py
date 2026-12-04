@@ -94,14 +94,14 @@ def ksk_step(keys: list[KeyView], timing: Timing) -> Step:
             return Step(
                 "double-sign",
                 "both KSKs are signing the DNSKEY RRset; wait out the DNSKEY TTL, "
-                "then add the new DS at the parent",
+                "then add the new DS records at the parent",
                 "ksk ds-submitted",
                 earliest,
             )
         earliest = newer.ds_at_parent + timing.ds_ttl
         return Step(
             "ds-submitted",
-            "both KSKs are signing and the new DS has been submitted; "
+            "both KSKs are signing and the new DS records have been submitted; "
             "wait out the parent DS TTL before removing the previous KSK",
             "ksk finish",
             earliest,

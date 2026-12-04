@@ -11,7 +11,21 @@
 
 #include <ldns/ldns.h>
 
-#define ITY_ALGO 13
+/* Parameters for the one DNSSEC algorithm this proxy signs with.
+ * The value is defined in crypto.c. KSK and ZSK both use it (RFC 4035).
+ * scalar_octets is the width of the private scalar and of each signature
+ * integer. The DNS public key and the signature are both twice that
+ * (X||Y and r||s). curve_nid is the OpenSSL named curve.
+ */
+typedef struct {
+    uint8_t number;
+    int curve_nid;
+    size_t scalar_octets;
+    ldns_signing_algorithm ldns_algorithm;
+} ity_dnssec_alg;
+
+extern const ity_dnssec_alg ity_dnssec;
+
 #define ITY_INCEPTION_SKEW 300u
 #define ITY_UDP_MAX 1232u
 #define ITY_CO_BIT 0x4000u
@@ -73,7 +87,8 @@ void ity_install_signals(void);
 int ity_stopping(void);
 
 int ity_b64_decode(const char *text, uint8_t **out, size_t *out_length);
-ldns_key *ity_key_from_raw(const uint8_t *private_key, const uint8_t *public_key, uint16_t flags, ldns_rdf *apex);
+ldns_key *ity_key_from_raw(const uint8_t *private_key, size_t private_length, const uint8_t *public_key,
+                           size_t public_length, uint16_t flags, ldns_rdf *apex);
 
 ldns_rr_list *ity_sign(ity_zone *zone, ldns_rr_list *rrset, int use_ksk);
 

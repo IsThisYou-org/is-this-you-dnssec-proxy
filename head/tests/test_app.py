@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 
@@ -44,6 +45,10 @@ def test_token_and_forwarding(store):
     document = json.loads(body)
     assert document["zones"][0]["name"] == "example.com."
     assert document["zones"][0]["keys"][0]["private"]
+    for key in document["zones"][0]["keys"]:
+        assert key["algorithm"] == 14
+        assert len(base64.b64decode(key["private"])) == 48
+        assert len(base64.b64decode(key["public"])) == 96
 
     status, _headers, body = _call(direct, "/v1/config", "203.0.113.10", {"HTTP_X_ITY_TOKEN": "wrong-token"})
     assert status == "403 Forbidden"

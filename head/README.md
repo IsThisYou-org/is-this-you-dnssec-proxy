@@ -1,10 +1,10 @@
 # ity-head
 
-Head end for the signing proxies. It generates ECDSA P-256 KSKs and ZSKs,
-stores them under `/opt/data`, and serves each proxy its zones, upstreams,
-private keys, and lifetimes over HTTP. James's nginx terminates TLS in front
-and is expected to reject a bad token before the request is proxied. The head
-end checks the token again.
+Head end for the signing proxies. It generates ECDSA P-384 KSKs and ZSKs
+(DNSSEC algorithm 14, RFC 6605), stores them under `/opt/data`, and serves
+each proxy its zones, upstreams, private keys, and lifetimes over HTTP.
+James's nginx terminates TLS in front and is expected to reject a bad token
+before the request is proxied. The head end checks the token again.
 
 The HTTP service is only the config download (`GET /v1/config`). Adding a
 proxy or a zone is done with `ity-admin` against the database. The nginx map
@@ -101,9 +101,9 @@ KSK double-signature. Both KSKs are published and both sign DNSKEY.
 
 1. `ksk start` adds the new KSK. Both sign.
 2. Wait at least the DNSKEY TTL.
-3. Publish the new DS at the parent. `ds` prints it and says to keep the previous DS. Then `ksk ds-submitted`.
+3. Publish the new DS records at the parent. `ds` prints SHA-256 then SHA-384 and says to keep the previous DS records. Then `ksk ds-submitted`.
 4. Wait the parent DS TTL (`--ds-ttl` on the zone).
-5. `ksk finish` removes the old KSK. Remove its DS at the parent after that.
+5. `ksk finish` removes the old KSK. Remove its DS records at the parent after that.
 
 `ds_at_parent` on the new KSK is the Unix time `ksk ds-submitted` was run.
 The parent TTL wait starts then, because the head end cannot see the parent.

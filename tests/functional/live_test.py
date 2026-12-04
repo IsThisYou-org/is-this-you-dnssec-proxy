@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import base64
 import datetime
 import ipaddress
 import os
+import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -14,6 +17,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from wsgiref.simple_server import make_server
 
 import dns.dnssec
 import dns.flags
@@ -28,14 +32,13 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
-from wsgiref.simple_server import make_server
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "head"))
 
-from ity.app import make_application  # noqa: E402
-from ity.cli import main as admin_main  # noqa: E402
-from ity.store import Store  # noqa: E402
+from ity.app import make_application
+from ity.cli import main as admin_main
+from ity.store import Store
 
 ORIGIN = dns.name.from_text("example.test.")
 WWW = dns.name.from_text("www.example.test.")
@@ -47,6 +50,7 @@ TOKEN = "token-one"
 
 
 class Unsigned(threading.Thread):
+
     def __init__(self):
         super().__init__(daemon=True)
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -59,8 +63,8 @@ class Unsigned(threading.Thread):
         self.udp.settimeout(0.2)
         self.tcp.settimeout(0.2)
         self._stop = threading.Event()
-        self.soa = dns.rrset.from_text(
-            ORIGIN, 86400, "IN", "SOA", "ns.example.test. hostmaster.example.test. 1 3600 600 86400 86400")
+        self.soa = dns.rrset.from_text(ORIGIN, 86400, "IN", "SOA",
+                                       "ns.example.test. hostmaster.example.test. 1 3600 600 86400 86400")
 
     def stop(self):
         self._stop.set()
@@ -69,13 +73,13 @@ class Unsigned(threading.Thread):
         while not self._stop.is_set():
             try:
                 data, peer = self.udp.recvfrom(65535)
-            except socket.timeout:
+            except TimeoutError:
                 data = None
             if data:
                 self.udp.sendto(self.answer(data).to_wire(), peer)
             try:
                 conn, _peer = self.tcp.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             threading.Thread(target=self.serve_tcp, args=(conn, ), daemon=True).start()
 
@@ -129,8 +133,7 @@ class Unsigned(threading.Thread):
             response.answer.append(dns.rrset.from_text(ORIGIN, 86400, "IN", "NS", "ns.example.test."))
             return response
         if name == ORIGIN and question.rdtype == dns.rdatatype.DNSKEY:
-            response.answer.append(
-                dns.rrset.from_text(ORIGIN, 300, "IN", "DNSKEY", "256 3 13 " + ("AA" * 44)))
+            response.answer.append(dns.rrset.from_text(ORIGIN, 300, "IN", "DNSKEY", "256 3 13 " + ("AA" * 44)))
             return response
         if name == WWW and question.rdtype == dns.rdatatype.A:
             response.answer.append(dns.rrset.from_text(WWW, 86400, "IN", "A", "192.0.2.80"))
@@ -151,18 +154,18 @@ class Unsigned(threading.Thread):
 
 
 def make_certs(directory: Path):
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     ca_key = ec.generate_private_key(ec.SECP256R1())
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "ity-test-ca")])
     ca_cert = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name).public_key(
-        ca_key.public_key()).serial_number(1).not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(
-            now + datetime.timedelta(days=2)).add_extension(x509.BasicConstraints(ca=True, path_length=None),
-                                                            critical=True).sign(ca_key, hashes.SHA256()))
+        ca_key.public_key()).serial_number(1).not_valid_before(now - datetime.timedelta(
+            days=1)).not_valid_after(now + datetime.timedelta(days=2)).add_extension(
+                x509.BasicConstraints(ca=True, path_length=None), critical=True).sign(ca_key, hashes.SHA256()))
     key = ec.generate_private_key(ec.SECP256R1())
-    cert = (x509.CertificateBuilder().subject_name(
-        x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])).issuer_name(ca_cert.subject).public_key(
-            key.public_key()).serial_number(2).not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(
-                now + datetime.timedelta(days=2)).add_extension(
+    cert = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(
+        NameOID.COMMON_NAME, "127.0.0.1")])).issuer_name(ca_cert.subject).public_key(
+            key.public_key()).serial_number(2).not_valid_before(now - datetime.timedelta(
+                days=1)).not_valid_after(now + datetime.timedelta(days=2)).add_extension(
                     x509.SubjectAlternativeName([x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]),
                     critical=False).sign(ca_key, hashes.SHA256()))
     ca_path = directory / "ca.pem"
@@ -171,8 +174,7 @@ def make_certs(directory: Path):
     ca_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
     cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
     key_path.write_bytes(
-        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                          serialization.NoEncryption()))
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     return ca_path, cert_path, key_path
 
 
@@ -193,6 +195,93 @@ def dnskeys(port):
 
 def validate(rrset, sigset, keys):
     dns.dnssec.validate(rrset, sigset, {ORIGIN: keys})
+
+
+def assert_rrsig_alg14(response):
+    found = False
+    for section in (response.answer, response.authority, response.additional):
+        for rrset in section:
+            if rrset.rdtype != dns.rdatatype.RRSIG:
+                continue
+            for rr in rrset:
+                found = True
+                if rr.algorithm != 14 or len(rr.signature) != 96:
+                    raise AssertionError(rr.to_text())
+    if not found:
+        raise AssertionError("response has no RRSIG")
+
+
+def write_delv_anchor(path: Path, dnskey) -> None:
+    key_b64 = base64.b64encode(dnskey.key).decode("ascii")
+    path.write_text("trust-anchors {\n"
+                    f'    example.test. static-key {dnskey.flags} {dnskey.protocol} {dnskey.algorithm} "{key_b64}";\n'
+                    "};\n")
+
+
+def write_unbound_config(path: Path, port: int, dnskey) -> None:
+    key_b64 = base64.b64encode(dnskey.key).decode("ascii")
+    anchor = f"example.test. DNSKEY {dnskey.flags} {dnskey.protocol} {dnskey.algorithm} {key_b64}"
+    # unbound treats the test. TLD as a built-in empty zone. nodefault
+    # lets the stub reach the proxy. localhost queries are off by default.
+    path.write_text("server:\n"
+                    "    do-ip6: no\n"
+                    "    do-not-query-localhost: no\n"
+                    "    username: \"\"\n"
+                    "    local-zone: \"test.\" nodefault\n"
+                    f"    trust-anchor: \"{anchor}\"\n"
+                    "stub-zone:\n"
+                    "    name: \"example.test.\"\n"
+                    f"    stub-addr: 127.0.0.1@{port}\n")
+
+
+def assert_delv(port, anchor: Path, qname: str, qtype: str) -> None:
+    # +root= names the trust-anchor owner. delv's -a file otherwise
+    # loads only the DNS root, and this zone is not the root.
+    result = subprocess.run(
+        [
+            "delv", "@127.0.0.1", "-4", "-a",
+            str(anchor), "-p",
+            str(port), "+root=example.test", "+dnssec", "+multiline=0", qname, qtype
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    text = result.stdout + result.stderr
+    if result.returncode != 0 or "fully validated" not in text.lower():
+        raise AssertionError(text)
+    if not re.search(rf"RRSIG\s+{qtype}\s+14\s", text, re.IGNORECASE):
+        raise AssertionError("delv did not show an algorithm 14 RRSIG\n" + text)
+
+
+def assert_unbound(config: Path, qname: str, qtype: str) -> None:
+    result = subprocess.run(
+        ["unbound-host", "-C", str(config), "-4", "-v", "-t", qtype, qname],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    text = result.stdout + result.stderr
+    if result.returncode != 0 or "(secure)" not in text.lower():
+        raise AssertionError(text)
+
+
+def assert_drill(port, anchor: Path, qname: str, qtype: str) -> None:
+    result = subprocess.run(
+        ["drill", "-S", "-k", str(anchor), "-p",
+         str(port), qname, qtype, "@127.0.0.1"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    text = result.stdout + result.stderr
+    if result.returncode != 0 or "BOGUS" in text.upper() or "Chase successful" not in text:
+        raise AssertionError(text)
+    if not re.search(r"alg:\s*14\b", text):
+        raise AssertionError("drill did not validate algorithm 14\n" + text)
 
 
 def wait_until(predicate, timeout=15):
@@ -219,6 +308,9 @@ def main():
     proxy_bin = ROOT / "proxy" / "ity-proxy"
     if not proxy_bin.is_file():
         raise SystemExit(f"build the proxy first: {proxy_bin}")
+    missing = [name for name in ("drill", "delv", "unbound-host") if shutil.which(name) is None]
+    if missing:
+        raise SystemExit("missing " + ", ".join(missing))
     with tempfile.TemporaryDirectory(prefix="ity-live-") as tmp:
         directory = Path(tmp)
         token_path = directory / "ity_token"
@@ -231,8 +323,9 @@ def main():
         unsigned.start()
         assert admin_main(["--db", str(db_path), "proxy", "add", "127.0.0.1", TOKEN]) == 0
         assert admin_main(["--db", str(db_path), "zone", "add", "example.test"]) == 0
-        assert admin_main(
-            ["--db", str(db_path), "upstream", "add", "example.test", "127.0.0.1", str(unsigned.port)]) == 0
+        assert admin_main(["--db",
+                           str(db_path), "upstream", "add", "example.test", "127.0.0.1",
+                           str(unsigned.port)]) == 0
         assert admin_main(["--db", str(db_path), "keys", "generate", "example.test"]) == 0
         store = Store(str(db_path))
         app = make_application(store, None)
@@ -264,15 +357,21 @@ def main():
             ksks = [rr for rr in keys if rr.flags & 1]
             zsks = [rr for rr in keys if not (rr.flags & 1)]
             assert len(ksks) == 1 and len(zsks) == 1
-            assert ksks[0].algorithm == 13 and len(ksks[0].key) == 64
+            assert ksks[0].algorithm == zsks[0].algorithm == 14
+            assert len(ksks[0].key) == len(zsks[0].key) == 96
             response = query(dns_port, WWW, dns.rdatatype.A, ednsflags=dns.flags.DO)
             www = response.find_rrset(response.answer, WWW, dns.rdataclass.IN, dns.rdatatype.A)
             www_sig = response.find_rrset(response.answer, WWW, dns.rdataclass.IN, dns.rdatatype.RRSIG,
                                           dns.rdatatype.A)
             assert www.ttl == 300
+            assert www_sig[0].algorithm == 14
+            assert len(www_sig[0].signature) == 96
             assert www_sig[0].key_tag == dns.dnssec.key_id(zsks[0])
             assert www_sig[0].expiration - www_sig[0].inception == 7200
             validate(www, www_sig, keys)
+            assert_rrsig_alg14(response)
+            dnskey_response = query(dns_port, ORIGIN, dns.rdatatype.DNSKEY, ednsflags=dns.flags.DO)
+            assert_rrsig_alg14(dnskey_response)
             apex = query(dns_port, ORIGIN, dns.rdatatype.A, ednsflags=dns.flags.DO)
             apex_a = apex.find_rrset(apex.answer, ORIGIN, dns.rdataclass.IN, dns.rdatatype.A)
             assert apex_a.ttl == 45
@@ -292,6 +391,7 @@ def main():
             nsec_sig = missing.find_rrset(missing.authority, missing_name, dns.rdataclass.IN, dns.rdatatype.RRSIG,
                                           dns.rdatatype.NSEC)
             validate(nsec_set, nsec_sig, keys)
+            assert_rrsig_alg14(missing)
             nodata = query(dns_port, WWW, dns.rdatatype.TXT, ednsflags=dns.flags.DO)
             assert nodata.rcode() == dns.rcode.NOERROR and not nodata.answer
             nodata_nsec = nsec_of(nodata, WWW)
@@ -308,7 +408,9 @@ def main():
             assert formerr.rcode() == dns.rcode.FORMERR
             tcp_response = query(dns_port, WWW, dns.rdatatype.A, tcp=True, ednsflags=dns.flags.DO)
             assert tcp_response.answer
-            referral = query(dns_port, dns.name.from_text("www.child.example.test."), dns.rdatatype.A,
+            referral = query(dns_port,
+                             dns.name.from_text("www.child.example.test."),
+                             dns.rdatatype.A,
                              ednsflags=dns.flags.DO)
             assert dns.flags.AA not in referral.flags
             referral_nsec = nsec_of(referral, CHILD)
@@ -323,34 +425,25 @@ def main():
 
             def switched():
                 message = query(dns_port, WWW, dns.rdatatype.A, ednsflags=dns.flags.DO)
-                sig = message.find_rrset(message.answer, WWW, dns.rdataclass.IN, dns.rdatatype.RRSIG,
-                                         dns.rdatatype.A)
-                return sig[0].key_tag != old_zsk
+                sig = message.find_rrset(message.answer, WWW, dns.rdataclass.IN, dns.rdatatype.RRSIG, dns.rdatatype.A)
+                return sig[0].key_tag != old_zsk and sig[0].algorithm == 14 and len(sig[0].signature) == 96
 
             assert wait_until(switched)
-            assert len([rr for rr in dnskeys(dns_port) if not (rr.flags & 1)]) == 2
+            rolled_keys = dnskeys(dns_port)
+            assert len([rr for rr in rolled_keys if not (rr.flags & 1)]) == 2
+            assert all(rr.algorithm == 14 and len(rr.key) == 96 for rr in rolled_keys)
             anchor = directory / "anchor.key"
             anchor.write_text(f"{ORIGIN} IN DNSKEY {ksks[0].to_text()}\n")
-            drill = subprocess.run(
-                ["drill", "-S", "-k", str(anchor), "-p", str(dns_port), "www.example.test", "A", "@127.0.0.1"],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if drill.returncode != 0 or "BOGUS" in drill.stdout.upper() or "BOGUS" in drill.stderr.upper():
-                raise AssertionError(drill.stdout + drill.stderr)
-            denial = subprocess.run(
-                [
-                    "drill", "-S", "-k",
-                    str(anchor), "-p",
-                    str(dns_port), "no.such.example.test", "A", "@127.0.0.1"
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if denial.returncode != 0 or "BOGUS" in denial.stdout.upper() or "BOGUS" in denial.stderr.upper():
-                raise AssertionError(denial.stdout + denial.stderr)
+            delv_anchor = directory / "delv.trust"
+            write_delv_anchor(delv_anchor, ksks[0])
+            unbound_config = directory / "unbound.conf"
+            write_unbound_config(unbound_config, dns_port, ksks[0])
+            assert_drill(dns_port, anchor, "www.example.test", "A")
+            assert_drill(dns_port, anchor, "no.such.example.test", "A")
+            assert_delv(dns_port, delv_anchor, "www.example.test", "A")
+            assert_delv(dns_port, delv_anchor, "example.test", "DNSKEY")
+            assert_unbound(unbound_config, "www.example.test", "A")
+            assert_unbound(unbound_config, "example.test", "DNSKEY")
             print("live test ok")
             print("zsk pre-publish observed:", rolled)
         except Exception:

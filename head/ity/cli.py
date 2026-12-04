@@ -8,7 +8,7 @@ import sys
 import time
 
 from ity.errors import ItyError, TooEarly
-from ity.keys import decode_public, ds_sha256
+from ity.keys import DNSSEC, decode_public, dnskey_rdata, ds_records, key_tag
 from ity.limits import DEFAULT_DS_TTL, DEFAULT_RRSIG_VALIDITY, DEFAULT_TTL_CAP
 from ity.store import Key, Store
 
@@ -170,10 +170,10 @@ def _dispatch(args: argparse.Namespace) -> None:
         print("new KSK is signing the DNSKEY RRset alongside the previous KSK")
     elif command == "ksk" and action == "ds-submitted":
         store.ksk_ds_submitted(args.zone, force=args.force)
-        print("recorded that the new DS is at the parent")
+        print("recorded that the new DS records are at the parent")
     elif command == "ksk" and action == "finish":
         store.ksk_finish(args.zone, force=args.force)
-        print("removed the previous KSK; remove its DS from the parent")
+        print("removed the previous KSK; remove its DS records from the parent")
     else:
         raise ItyError("unknown command")
 
@@ -210,7 +210,8 @@ def _print_keys(store: Store, name: str) -> None:
         print(f"    activated={_stamp(key.activated)} retired={_stamp(key.retired)} removed={_stamp(key.removed)}")
         if key.role == "ksk":
             print(f"    ds_at_parent={_stamp(key.ds_at_parent)}")
-            tag, _digest = ds_sha256(store.get_zone(name).name, key.flags, decode_public(key.public_b64))
+            public = decode_public(key.public_b64)
+            tag = key_tag(dnskey_rdata(key.flags, public))
             print(f"    keytag={tag}")
 
 
@@ -241,16 +242,20 @@ def _format_ds(store: Store, name: str) -> str:
     if not keys:
         return f"{zone.name} has no published KSK\n"
     ordered = sorted(keys, key=lambda key: (key.created, key.id))
-    lines = []
+    digest_list = ", ".join(f"{digest.number} {digest.name}" for digest in DNSSEC.digests)
+    lines = [f"; DNSSEC algorithm {DNSSEC.number}, DS digests {digest_list}"]
     for key in ordered:
-        tag, digest = ds_sha256(zone.name, key.flags, decode_public(key.public_b64))
         note = _ds_note(key, ordered)
-        lines.append(f"{zone.name} IN DS {tag} 13 2 {digest}{note}")
+        public = decode_public(key.public_b64)
+        for record in ds_records(zone.name, key.flags, public):
+            lines.append(f"{zone.name} IN DS {record.key_tag} {DNSSEC.number} "
+                         f"{record.digest_type} {record.digest}{note}")
     status = store.zone_status(name).ksk
     if status.phase == "double-sign":
-        lines.append("add the new DS at the parent and keep the previous DS, then run: ksk ds-submitted")
+        lines.append(
+            "add the new DS records at the parent and keep the previous DS records, then run: ksk ds-submitted")
     elif status.phase == "ds-submitted":
-        lines.append("after the parent DS TTL, run: ksk finish, then remove the previous DS")
+        lines.append("after the parent DS TTL, run: ksk finish, then remove the previous DS records")
     return "\n".join(lines) + "\n"
 
 
@@ -258,10 +263,10 @@ def _ds_note(key: Key, ordered: list[Key]) -> str:
     if len(ordered) < 2:
         return ""
     if key.id == ordered[-1].id and key.ds_at_parent is None:
-        return "  ; new KSK, add this DS at the parent and keep the previous DS"
+        return "  ; new KSK, add these DS records at the parent and keep the previous DS records"
     if key.id == ordered[-1].id:
-        return "  ; new KSK, DS submitted at the parent"
-    return "  ; previous KSK, keep this DS until the key is removed"
+        return "  ; new KSK, DS records submitted at the parent"
+    return "  ; previous KSK, keep these DS records until the key is removed"
 
 
 def _stamp(value: int | None) -> str:
