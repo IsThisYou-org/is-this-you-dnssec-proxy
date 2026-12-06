@@ -310,8 +310,7 @@ def main():
     slow = Upstream(CURRENT_SERIAL, delay=SLOW_DELAY)
     stale = Upstream(STALE_SERIAL)
     blackhole = Upstream(CURRENT_SERIAL, respond=False)
-    decoy = Upstream(CURRENT_SERIAL)
-    servers = (fast, slow, stale, blackhole, decoy)
+    servers = (fast, slow, stale, blackhole)
     for server in servers:
         server.start()
     with tempfile.TemporaryDirectory(prefix="ity-upstream-") as tmp:
@@ -324,7 +323,6 @@ def main():
         log_path = directory / "proxy.log"
         assert admin_main(["--db", str(db_path), "proxy", "add", "127.0.0.1", TOKEN]) == 0
         assert admin_main(["--db", str(db_path), "zone", "add", "example.test"]) == 0
-        assert admin_main(["--db", str(db_path), "upstream", "add", "example.test", "127.0.0.1", str(decoy.port)]) == 0
         assert admin_main(["--db", str(db_path), "keys", "generate", "example.test"]) == 0
         for server in (fast, slow, stale, blackhole):
             assert admin_main(
@@ -358,7 +356,7 @@ def main():
         })
         proxy = subprocess.Popen([str(proxy_bin)], env=env, stdout=log_file, stderr=subprocess.STDOUT)
         try:
-            run_checks(dns_port, log_path, fast, slow, stale, blackhole, decoy)
+            run_checks(dns_port, log_path, fast, slow, stale, blackhole)
             print("upstream test ok")
         except Exception:
             log_file.flush()
@@ -378,7 +376,7 @@ def main():
                 server.stop()
 
 
-def run_checks(dns_port, log_path, fast, slow, stale, blackhole, decoy):
+def run_checks(dns_port, log_path, fast, slow, stale, blackhole):
 
     def ready():
         _wire, message = exchange(dns_port, query_for(ORIGIN, dns.rdatatype.DNSKEY, 1232), tcp=False)
@@ -392,7 +390,6 @@ def run_checks(dns_port, log_path, fast, slow, stale, blackhole, decoy):
     assert stale.counts()[3] >= 1
     assert blackhole.counts()[3] >= 1
     assert blackhole.counts()[1] == 0
-    assert decoy.counts()[0] == 0
     log = log_path.read_text()
     assert f"upstream 127.0.0.1:{blackhole.port} for example.test. is down" in log
     assert f"upstream 127.0.0.1:{stale.port} for example.test. serial {STALE_SERIAL} is behind {CURRENT_SERIAL}" in log
@@ -404,7 +401,6 @@ def run_checks(dns_port, log_path, fast, slow, stale, blackhole, decoy):
     assert slow.counts()[2] == 0
     assert stale.counts()[2] == 0
     assert blackhole.counts()[2] == 0
-    assert decoy.counts()[0] == 0
 
     tcp_before = fast.counts()[1]
     _wire, wide = exchange(dns_port, query_for(WIDE, dns.rdatatype.TXT, 1232), tcp=False)
@@ -436,6 +432,8 @@ def run_checks(dns_port, log_path, fast, slow, stale, blackhole, decoy):
         return down_line in log_path.read_text()
 
     wait_until(marked_down, timeout=45)
+    # The health pass that noticed the failure may still be querying another server.
+    time.sleep(2)
     a_after_down = fast.counts()[2]
     for _ in range(4):
         _wire, message = exchange(dns_port, query_for(WWW, dns.rdatatype.A, 1232), tcp=False)
@@ -445,7 +443,6 @@ def run_checks(dns_port, log_path, fast, slow, stale, blackhole, decoy):
     assert stale.counts()[2] == 0
     assert blackhole.counts()[1] == 0
     assert blackhole.counts()[2] == 0
-    assert decoy.counts()[0] == 0
 
 
 if __name__ == "__main__":

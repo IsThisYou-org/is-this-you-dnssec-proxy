@@ -58,12 +58,15 @@ def _parser() -> argparse.ArgumentParser:
     add_pu.add_argument("ip")
     add_pu.add_argument("address")
     add_pu.add_argument("port", nargs="?", type=int, default=53)
+    add_pu.add_argument("--zone", help="override for this zone")
     rm_pu = proxy_up_sub.add_parser("remove")
     rm_pu.add_argument("ip")
     rm_pu.add_argument("address")
     rm_pu.add_argument("port", nargs="?", type=int, default=53)
+    rm_pu.add_argument("--zone", help="override for this zone")
     clear_pu = proxy_up_sub.add_parser("clear")
     clear_pu.add_argument("ip")
+    clear_pu.add_argument("--zone", help="override for this zone")
 
     zone = sub.add_parser("zone")
     zone_sub = zone.add_subparsers(dest="action", required=True)
@@ -90,17 +93,6 @@ def _parser() -> argparse.ArgumentParser:
     zone_sub.add_parser("list")
     show = zone_sub.add_parser("show")
     show.add_argument("name")
-
-    upstream = sub.add_parser("upstream")
-    up_sub = upstream.add_subparsers(dest="action", required=True)
-    add_u = up_sub.add_parser("add")
-    add_u.add_argument("zone")
-    add_u.add_argument("address")
-    add_u.add_argument("port", nargs="?", type=int, default=53)
-    rm_u = up_sub.add_parser("remove")
-    rm_u.add_argument("zone")
-    rm_u.add_argument("address")
-    rm_u.add_argument("port", nargs="?", type=int, default=53)
 
     keys = sub.add_parser("keys")
     key_sub = keys.add_subparsers(dest="action", required=True)
@@ -213,12 +205,6 @@ def _dispatch(args: argparse.Namespace) -> None:
             print(f"{zone.name} rrsig_validity={zone.rrsig_validity} ttl_cap={zone.ttl_cap} ds_ttl={zone.ds_ttl}")
     elif command == "zone" and action == "show":
         _print_show(store, args.zone)
-    elif command == "upstream" and action == "add":
-        store.add_upstream(args.zone, args.address, args.port)
-        print("added upstream")
-    elif command == "upstream" and action == "remove":
-        store.remove_upstream(args.zone, args.address, args.port)
-        print("removed upstream")
     elif command == "keys" and action == "generate":
         store.generate_keys(args.zone)
         print(f"generated KSK and ZSK for {store.get_zone(args.zone).name}")
@@ -228,6 +214,7 @@ def _dispatch(args: argparse.Namespace) -> None:
         print(_format_ds(store, args.zone), end="")
     elif command == "status":
         print(_format_status(store, args.zone), end="")
+        _print_resolution(store, args.zone)
     elif command == "zsk" and action == "start":
         store.zsk_start(args.zone)
         print("published a new inactive ZSK")
@@ -260,12 +247,7 @@ def _print_show(store: Store, name: str) -> None:
     print(f"below_apex_types: {_shown_types(zone.below_apex_types)}")
     print(f"ttl_max: {_shown_ttl(zone.ttl_max)}")
     print(f"ttl_min: {_shown_ttl(zone.ttl_min)}")
-    print("upstreams:")
-    upstreams = store.list_upstreams(name)
-    if not upstreams:
-        print("  (none)")
-    for item in upstreams:
-        print(f"  {item.address}:{item.port}")
+    _print_resolution(store, name)
     _print_keys(store, name)
     print(_format_status(store, name), end="")
     print(_format_ds(store, name), end="")
@@ -345,11 +327,23 @@ def _ds_note(key: Key, ordered: list[Key]) -> str:
     return "  ; previous KSK, keep these DS records until the key is removed"
 
 
+def _format_upstream_list(upstreams) -> str:
+    if not upstreams:
+        return "(none)"
+    return ", ".join(f"{item.address}:{item.port}" for item in upstreams)
+
+
 def _proxy_upstreams(store: Store, args: argparse.Namespace) -> None:
-    if args.upstream_action == "add":
+    if args.upstream_action == "add" and args.zone:
+        store.add_proxy_zone_upstream(args.ip, args.zone, args.address, args.port)
+    elif args.upstream_action == "add":
         store.add_proxy_upstream(args.ip, args.address, args.port)
+    elif args.upstream_action == "remove" and args.zone:
+        store.remove_proxy_zone_upstream(args.ip, args.zone, args.address, args.port)
     elif args.upstream_action == "remove":
         store.remove_proxy_upstream(args.ip, args.address, args.port)
+    elif args.upstream_action == "clear" and args.zone:
+        store.clear_proxy_zone_upstreams(args.ip, args.zone)
     elif args.upstream_action == "clear":
         store.clear_proxy_upstreams(args.ip)
     else:
@@ -358,22 +352,36 @@ def _proxy_upstreams(store: Store, args: argparse.Namespace) -> None:
 
 
 def _print_proxy_upstreams(store: Store, ip: str) -> None:
-    listed = store.list_proxy_upstreams(ip)
-    if listed is None:
-        print(f"{ip} uses each zone's upstream list")
-        return
-    print(f"{ip} upstreams:")
-    for item in listed:
-        print(f"  {item.address}:{item.port}")
+    print(f"{ip} default upstreams: {_format_upstream_list(store.list_proxy_upstreams(ip))}")
+    for zone, upstreams in store.list_proxy_zone_upstreams(ip).items():
+        print(f"  {zone}: {_format_upstream_list(upstreams)}")
+    _print_proxy_gaps(store, ip)
 
 
 def _print_proxy_upstream_line(store: Store, ip: str) -> None:
-    listed = store.list_proxy_upstreams(ip)
-    if listed is None:
-        print("  upstreams: zone list")
+    print(f"  default upstreams: {_format_upstream_list(store.list_proxy_upstreams(ip))}")
+    for zone, upstreams in store.list_proxy_zone_upstreams(ip).items():
+        print(f"  {zone}: {_format_upstream_list(upstreams)}")
+    _print_proxy_gaps(store, ip)
+
+
+def _print_resolution(store: Store, zone: str) -> None:
+    rows = [item for item in store.zone_resolution(zone) if item.serveable]
+    if not rows:
         return
-    text = ", ".join(f"{item.address}:{item.port}" for item in listed)
-    print(f"  upstreams: {text}")
+    print("served:")
+    for item in rows:
+        if item.upstreams:
+            print(f"  {item.proxy_ip}: {_format_upstream_list(item.upstreams)}")
+        else:
+            print(f"  {item.proxy_ip}: no upstreams")
+
+
+def _print_proxy_gaps(store: Store, ip: str) -> None:
+    for zone in store.list_zones():
+        for item in store.zone_resolution(zone.name):
+            if item.proxy_ip == ip and item.serveable and not item.upstreams:
+                print(f"  {zone.name}: no upstreams")
 
 
 def _proxy_zones(store: Store, args: argparse.Namespace) -> None:

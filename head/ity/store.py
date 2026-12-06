@@ -32,8 +32,8 @@ _DEFAULT_APEX = "default_apex_types"
 _DEFAULT_BELOW = "default_below_apex_types"
 _DEFAULT_TTL_MAX = "default_ttl_max"
 _DEFAULT_TTL_MIN = "default_ttl_min"
-# The signing proxy rejects a zone with more than this many upstreams.
-_PROXY_UPSTREAM_MAX = 8
+# Each proxy list holds at most this many addresses. The proxy rejects a longer one.
+_UPSTREAM_MAX = 8
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -63,19 +63,20 @@ CREATE TABLE IF NOT EXISTS proxy_zones (
     zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
     PRIMARY KEY (proxy_id, zone_id)
 );
-CREATE TABLE IF NOT EXISTS upstreams (
-    id INTEGER PRIMARY KEY,
-    zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
-    address TEXT NOT NULL,
-    port INTEGER NOT NULL,
-    UNIQUE (zone_id, address, port)
-);
 CREATE TABLE IF NOT EXISTS proxy_upstreams (
     id INTEGER PRIMARY KEY,
     proxy_id INTEGER NOT NULL REFERENCES proxies(id) ON DELETE CASCADE,
     address TEXT NOT NULL,
     port INTEGER NOT NULL,
     UNIQUE (proxy_id, address, port)
+);
+CREATE TABLE IF NOT EXISTS proxy_zone_upstreams (
+    id INTEGER PRIMARY KEY,
+    proxy_id INTEGER NOT NULL REFERENCES proxies(id) ON DELETE CASCADE,
+    zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
+    address TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    UNIQUE (proxy_id, zone_id, address, port)
 );
 CREATE TABLE IF NOT EXISTS keys (
     id INTEGER PRIMARY KEY,
@@ -118,6 +119,15 @@ class Zone:
 class Upstream:
     address: str
     port: int
+
+
+@dataclass(frozen=True)
+class ZoneResolution:
+    """Upstreams one proxy would use for one zone."""
+
+    proxy_ip: str
+    upstreams: tuple[Upstream, ...]
+    serveable: bool
 
 
 @dataclass(frozen=True)
@@ -288,63 +298,21 @@ class Store:
             raise ItyError(f"no zone {zone}")
         return _zone(row)
 
-    def add_upstream(self, name: str, address: str, port: int = 53) -> None:
-        zone = self.get_zone(name)
-        ip = canonical_ip(address)
-        port_n = _port(port)
-        with self._tx(True) as conn:
-            zone_id = self._zone_id(conn, zone.name)
-            try:
-                conn.execute(
-                    "INSERT INTO upstreams (zone_id, address, port) VALUES (?, ?, ?)",
-                    (zone_id, ip, port_n),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise ItyError(f"upstream {ip}:{port_n} already exists for {zone.name}") from exc
-            self._bump(conn)
-
-    def remove_upstream(self, name: str, address: str, port: int = 53) -> None:
-        zone = self.get_zone(name)
-        ip = canonical_ip(address)
-        port_n = _port(port)
-        with self._tx(True) as conn:
-            zone_id = self._zone_id(conn, zone.name)
-            cursor = conn.execute(
-                "DELETE FROM upstreams WHERE zone_id = ? AND address = ? AND port = ?",
-                (zone_id, ip, port_n),
-            )
-            if cursor.rowcount == 0:
-                raise ItyError(f"no upstream {ip}:{port_n} for {zone.name}")
-            self._bump(conn)
-
-    def list_upstreams(self, name: str) -> list[Upstream]:
-        zone = self.get_zone(name)
-        with self._tx(False) as conn:
-            rows = conn.execute(
-                "SELECT address, port FROM upstreams WHERE zone_id = ? ORDER BY address, port",
-                (self._zone_id(conn, zone.name), ),
-            ).fetchall()
-        return [Upstream(address=row["address"], port=row["port"]) for row in rows]
-
     def add_proxy_upstream(self, ip: str, address: str, port: int = 53) -> None:
+        """Add an address to the proxy's default list."""
         canonical = canonical_ip(ip)
         host = canonical_ip(address)
         port_n = _port(port)
         with self._tx(True) as conn:
             proxy_id = self._proxy_id(conn, canonical)
-            count = conn.execute(
+            self._add_list_entry(
+                conn,
                 "SELECT COUNT(*) AS n FROM proxy_upstreams WHERE proxy_id = ?",
                 (proxy_id, ),
-            ).fetchone()
-            if count["n"] >= _PROXY_UPSTREAM_MAX:
-                raise ItyError(f"a proxy can list at most {_PROXY_UPSTREAM_MAX} upstreams")
-            try:
-                conn.execute(
-                    "INSERT INTO proxy_upstreams (proxy_id, address, port) VALUES (?, ?, ?)",
-                    (proxy_id, host, port_n),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise ItyError(f"upstream {host}:{port_n} already exists for proxy {canonical}") from exc
+                "INSERT INTO proxy_upstreams (proxy_id, address, port) VALUES (?, ?, ?)",
+                (proxy_id, host, port_n),
+                f"upstream {host}:{port_n} already exists for proxy {canonical}",
+            )
             self._bump(conn)
 
     def remove_proxy_upstream(self, ip: str, address: str, port: int = 53) -> None:
@@ -367,18 +335,105 @@ class Store:
             proxy_id = self._proxy_id(conn, canonical)
             cursor = conn.execute("DELETE FROM proxy_upstreams WHERE proxy_id = ?", (proxy_id, ))
             if cursor.rowcount == 0:
-                raise ItyError(f"{canonical} has no upstream list")
+                raise ItyError(f"{canonical} has no default upstream list")
             self._bump(conn)
 
     def list_proxy_upstreams(self, ip: str) -> list[Upstream] | None:
-        """None when this proxy uses each zone's upstream list."""
+        """None when this proxy has no default upstream list."""
         canonical = canonical_ip(ip)
         with self._tx(False) as conn:
             self._proxy_id(conn, canonical)
             rows = self._proxy_upstream_rows(conn, canonical)
         if not rows:
             return None
-        return [Upstream(address=row["address"], port=row["port"]) for row in rows]
+        return _upstream_list(rows)
+
+    def add_proxy_zone_upstream(self, ip: str, zone: str, address: str, port: int = 53) -> None:
+        canonical = canonical_ip(ip)
+        zone_name = canonical_zone(zone)
+        host = canonical_ip(address)
+        port_n = _port(port)
+        with self._tx(True) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            zone_id = self._zone_id(conn, zone_name)
+            self._add_list_entry(
+                conn,
+                "SELECT COUNT(*) AS n FROM proxy_zone_upstreams WHERE proxy_id = ? AND zone_id = ?",
+                (proxy_id, zone_id),
+                "INSERT INTO proxy_zone_upstreams (proxy_id, zone_id, address, port) VALUES (?, ?, ?, ?)",
+                (proxy_id, zone_id, host, port_n),
+                f"upstream {host}:{port_n} already exists for {zone_name} on {canonical}",
+            )
+            self._bump(conn)
+
+    def remove_proxy_zone_upstream(self, ip: str, zone: str, address: str, port: int = 53) -> None:
+        canonical = canonical_ip(ip)
+        zone_name = canonical_zone(zone)
+        host = canonical_ip(address)
+        port_n = _port(port)
+        with self._tx(True) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            zone_id = self._zone_id(conn, zone_name)
+            cursor = conn.execute(
+                "DELETE FROM proxy_zone_upstreams WHERE proxy_id = ? AND zone_id = ? AND address = ? AND port = ?",
+                (proxy_id, zone_id, host, port_n),
+            )
+            if cursor.rowcount == 0:
+                raise ItyError(f"no upstream {host}:{port_n} for {zone_name} on {canonical}")
+            self._bump(conn)
+
+    def clear_proxy_zone_upstreams(self, ip: str, zone: str) -> None:
+        canonical = canonical_ip(ip)
+        zone_name = canonical_zone(zone)
+        with self._tx(True) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            zone_id = self._zone_id(conn, zone_name)
+            cursor = conn.execute(
+                "DELETE FROM proxy_zone_upstreams WHERE proxy_id = ? AND zone_id = ?",
+                (proxy_id, zone_id),
+            )
+            if cursor.rowcount == 0:
+                raise ItyError(f"{canonical} has no upstream list for {zone_name}")
+            self._bump(conn)
+
+    def list_proxy_zone_upstreams(self, ip: str) -> dict[str, list[Upstream]]:
+        """Per-zone overrides, keyed by zone name."""
+        canonical = canonical_ip(ip)
+        with self._tx(False) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            rows = conn.execute(
+                "SELECT zones.name AS name, proxy_zone_upstreams.address AS address, "
+                "proxy_zone_upstreams.port AS port FROM proxy_zone_upstreams "
+                "JOIN zones ON zones.id = proxy_zone_upstreams.zone_id "
+                "WHERE proxy_zone_upstreams.proxy_id = ? ORDER BY zones.name, address, port",
+                (proxy_id, ),
+            ).fetchall()
+        listed: dict[str, list[Upstream]] = {}
+        for row in rows:
+            listed.setdefault(row["name"], []).append(Upstream(address=row["address"], port=row["port"]))
+        return listed
+
+    def zone_resolution(self, name: str) -> list[ZoneResolution]:
+        """Resolved list for every proxy assigned this zone.
+
+        A proxy with no zone list is assigned every zone. ``serveable`` means
+        the zone has an active KSK and an active ZSK. A serveable zone with an
+        empty list is left out of that proxy's config.
+        """
+        zone_name = canonical_zone(name)
+        with self._tx(False) as conn:
+            zone = conn.execute("SELECT id FROM zones WHERE name = ?", (zone_name, )).fetchone()
+            if zone is None:
+                raise ItyError(f"no zone {zone_name}")
+            serveable = self._zone_is_serveable(conn, zone["id"])
+            found = []
+            for proxy in conn.execute("SELECT id, ip FROM proxies ORDER BY ip").fetchall():
+                if not self._proxy_serves_zone(conn, proxy["id"], zone["id"]):
+                    continue
+                rows = self._resolve_upstream_rows(conn, proxy["id"], zone["id"])
+                found.append(
+                    ZoneResolution(proxy_ip=proxy["ip"], upstreams=tuple(_upstream_list(rows)), serveable=serveable))
+        return found
 
     def generate_keys(self, name: str) -> None:
         zone = self.get_zone(name)
@@ -429,14 +484,16 @@ class Store:
             generation = int(self._meta(conn, "generation", "0"))
             updated = int(self._meta(conn, "updated", "0"))
             allowed = None
-            proxy_upstreams = None
+            proxy_id = None
             if proxy_ip is not None:
                 canonical = canonical_ip(proxy_ip)
                 allowed = self._proxy_zone_ids(conn, canonical)
-                proxy_upstreams = self._proxy_upstream_rows(conn, canonical)
+                proxy = conn.execute("SELECT id FROM proxies WHERE ip = ?", (canonical, )).fetchone()
+                if proxy is not None:
+                    proxy_id = proxy["id"]
             document = {
                 "generation": generation,
-                "zones": self._served_zones(conn, allowed, proxy_upstreams),
+                "zones": self._served_zones(conn, allowed, proxy_id),
             }
             defaults = _defaults_json(conn)
             if defaults:
@@ -598,8 +655,43 @@ class Store:
             raise ItyError(f"no proxy {ip}")
         return row["id"]
 
+    def _add_list_entry(self, conn, count_sql, count_args, insert_sql, insert_args, duplicate: str) -> None:
+        count = conn.execute(count_sql, count_args).fetchone()
+        if count["n"] >= _UPSTREAM_MAX:
+            raise ItyError(f"a list can hold at most {_UPSTREAM_MAX} upstreams")
+        try:
+            conn.execute(insert_sql, insert_args)
+        except sqlite3.IntegrityError as exc:
+            raise ItyError(duplicate) from exc
+
+    def _proxy_serves_zone(self, conn: sqlite3.Connection, proxy_id: int, zone_id: int) -> bool:
+        rows = conn.execute("SELECT zone_id FROM proxy_zones WHERE proxy_id = ?", (proxy_id, )).fetchall()
+        if not rows:
+            return True
+        return any(row["zone_id"] == zone_id for row in rows)
+
+    def _zone_is_serveable(self, conn: sqlite3.Connection, zone_id: int) -> bool:
+        keys = self._keys(conn, zone_id)
+        published = [key for key in keys if key.removed is None and key.published is not None]
+        has_ksk = any(key.role == "ksk" and key.active for key in published)
+        has_zsk = any(key.role == "zsk" and key.active for key in published)
+        return has_ksk and has_zsk
+
+    def _resolve_upstream_rows(self, conn: sqlite3.Connection, proxy_id: int, zone_id: int):
+        """Per-zone override when one is set, otherwise the proxy's default list."""
+        specific = conn.execute(
+            "SELECT address, port FROM proxy_zone_upstreams WHERE proxy_id = ? AND zone_id = ? ORDER BY address, port",
+            (proxy_id, zone_id),
+        ).fetchall()
+        if specific:
+            return specific
+        return conn.execute(
+            "SELECT address, port FROM proxy_upstreams WHERE proxy_id = ? ORDER BY address, port",
+            (proxy_id, ),
+        ).fetchall()
+
     def _proxy_upstream_rows(self, conn: sqlite3.Connection, ip: str):
-        """Rows for a proxy upstream list, or None when the proxy has none.
+        """Rows for a proxy's default list, or None when it has none.
 
         A missing proxy also yields None. Callers that must reject an unknown
         proxy check it themselves.
@@ -624,21 +716,16 @@ class Store:
             return None
         return {row["zone_id"] for row in rows}
 
-    def _served_zones(self, conn: sqlite3.Connection, allowed: set[int] | None,
-                      proxy_upstreams: list | None) -> list[dict]:
+    def _served_zones(self, conn: sqlite3.Connection, allowed: set[int] | None, proxy_id: int | None) -> list[dict]:
         zones = []
+        if proxy_id is None:
+            return zones
         rows = conn.execute(f"SELECT id, {_ZONE_COLUMNS} FROM zones ORDER BY name").fetchall()
         for row in rows:
             if allowed is not None and row["id"] not in allowed:
                 continue
             keys = self._keys(conn, row["id"])
-            if proxy_upstreams is not None:
-                upstreams = proxy_upstreams
-            else:
-                upstreams = conn.execute(
-                    "SELECT address, port FROM upstreams WHERE zone_id = ? ORDER BY address, port",
-                    (row["id"], ),
-                ).fetchall()
+            upstreams = self._resolve_upstream_rows(conn, proxy_id, row["id"])
             published = [key for key in keys if key.removed is None and key.published is not None]
             if not any(key.role == "ksk" and key.active for key in published):
                 continue
@@ -736,7 +823,7 @@ class Store:
             conn.executescript(_SCHEMA)
             found = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
             if found is None:
-                self._set_meta(conn, "schema", "3")
+                self._set_meta(conn, "schema", "4")
                 self._set_meta(conn, "generation", "0")
                 self._set_meta(conn, "updated", "0")
             elif found["value"] == "1":
@@ -744,10 +831,12 @@ class Store:
                 conn.execute("ALTER TABLE zones ADD COLUMN below_apex_types TEXT")
                 conn.execute("ALTER TABLE zones ADD COLUMN ttl_max INTEGER")
                 conn.execute("ALTER TABLE zones ADD COLUMN ttl_min INTEGER")
-                self._set_meta(conn, "schema", "3")
-            elif found["value"] == "2":
-                self._set_meta(conn, "schema", "3")
-            elif found["value"] != "3":
+                conn.execute("DROP TABLE IF EXISTS upstreams")
+                self._set_meta(conn, "schema", "4")
+            elif found["value"] in ("2", "3"):
+                conn.execute("DROP TABLE IF EXISTS upstreams")
+                self._set_meta(conn, "schema", "4")
+            elif found["value"] != "4":
                 raise ItyError(f"unsupported database schema {found['value']}")
         finally:
             conn.close()
@@ -793,6 +882,10 @@ def check_timings(rrsig_validity: int, ttl_cap: int, ds_ttl: int) -> None:
         raise ItyError(f"parent DS TTL must be {DS_TTL_MIN}-{DS_TTL_MAX} seconds")
     if ttl_cap + INCEPTION_SKEW > rrsig_validity:
         raise ItyError("ttl cap plus the fixed 300s clock skew must not exceed RRSIG validity")
+
+
+def _upstream_list(rows) -> list[Upstream]:
+    return [Upstream(address=row["address"], port=row["port"]) for row in rows]
 
 
 def _port(port: int) -> int:

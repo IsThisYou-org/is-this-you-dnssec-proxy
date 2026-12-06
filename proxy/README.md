@@ -61,11 +61,9 @@ TTL cap, upstreams, and keys come from the head end, not from the environment.
 
 ## Upstreams
 
-The head end sends the unsigned servers for each zone. A proxy that has its
-own upstream list receives that list on every zone and queries those servers
-for all of them: the local copy, and the remote copies it should still try.
-A proxy without its own list queries the list stored on each zone. At most
-8 addresses are accepted on a zone.
+The head end sends, on each zone, the unsigned servers this proxy queries
+for that zone. The list has one to eight addresses. The proxy queries those
+servers and does not keep an upstream list of its own.
 
 The proxy keeps a smoothed round-trip time for each server. A query is sent
 to one server chosen at random from those whose smoothed time is close to

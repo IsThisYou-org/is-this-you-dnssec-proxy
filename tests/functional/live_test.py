@@ -399,7 +399,6 @@ def check_overrides(db_path, dns_port, unsigned):
     assert wait_until(hard_fallback)
 
     assert admin_main(["--db", str(db_path), "zone", "add", "other.test"]) == 0
-    assert admin_main(["--db", str(db_path), "upstream", "add", "other.test", "127.0.0.1", str(unsigned.port)]) == 0
     assert admin_main(["--db", str(db_path), "keys", "generate", "other.test"]) == 0
 
     def other_answers():
@@ -443,9 +442,9 @@ def main():
         unsigned.start()
         assert admin_main(["--db", str(db_path), "proxy", "add", "127.0.0.1", TOKEN]) == 0
         assert admin_main(["--db", str(db_path), "zone", "add", "example.test"]) == 0
-        assert admin_main(["--db",
-                           str(db_path), "upstream", "add", "example.test", "127.0.0.1",
-                           str(unsigned.port)]) == 0
+        assert admin_main(
+            ["--db", str(db_path), "proxy", "upstream", "add", "127.0.0.1", "127.0.0.1",
+             str(unsigned.port)]) == 0
         assert admin_main(["--db", str(db_path), "keys", "generate", "example.test"]) == 0
         store = Store(str(db_path))
         app = make_application(store, None)

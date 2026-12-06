@@ -13,9 +13,9 @@ of curve. `ity-admin ds` prints two DS records for each KSK, SHA-256 then
 SHA-384.
 
 Each proxy downloads the zones it serves. That is every serveable zone unless
-`proxy zones` names a shorter list. A proxy with its own upstream list queries
-that list for every zone it serves. A proxy without one queries each zone's
-list. A zone may set NODATA type lists and TTL
+`proxy zones` names a shorter list. For each of those zones the download
+carries the upstreams that proxy queries: its override for the zone, or its
+default list when it has no override. A zone may set NODATA type lists and TTL
 bounds; otherwise the config defaults apply, and otherwise the proxy keeps
 its built-in bitmap and the zone TTL cap. Delegation NS is not signed.
 

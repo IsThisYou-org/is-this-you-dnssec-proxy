@@ -64,9 +64,9 @@ ity-admin zone tune example.com --ds-ttl 3600
 ity-admin zone tune example.com --apex-types SOA,NS,DNSKEY,TXT,CAA,MX --below-apex-types TXT,CNAME --ttl-max 300 --ttl-min 30
 ity-admin defaults set --below-apex-types TXT --ttl-max 300
 ity-admin proxy zones 203.0.113.10 example.com
-ity-admin proxy upstream add 203.0.113.10 127.0.0.1 5300
+ity-admin proxy upstream add 203.0.113.10 192.0.2.53
+ity-admin proxy upstream add 203.0.113.10 127.0.0.1 5300 --zone example.com
 ity-admin proxy upstream clear 203.0.113.10
-ity-admin upstream add example.com 192.0.2.53
 ity-admin keys generate example.com
 ity-admin ds example.com
 ity-admin status example.com
@@ -91,13 +91,15 @@ override them. A type list is comma-separated mnemonics (`TXT,CNAME`) or
 field makes the zone inherit again. `proxy zones` with names serves only
 those zones; `--all` serves every zone, which is the default.
 
-`proxy upstream add` stores an address on one proxy. While that list has
-at least one address, the config that proxy downloads carries the list on
-every zone it serves, so the proxy can be given its local unsigned copy
-and the remote copies it should also try. `proxy upstream clear`, and
-removing the last address, leaves the list unset, and the download carries
-each zone's own upstreams. The list holds at most 8 addresses. `proxy list`
-prints the list, or `zone list` when the proxy uses the zone upstreams.
+`proxy upstream add` stores an address on that proxy's default list.
+`proxy upstream add --zone` stores an override used only for that zone.
+Each list holds at most 8 addresses. The config a proxy downloads puts the
+override on that zone when the override has an address, and the default
+list on every other zone it serves. `proxy upstream clear` removes the
+default list. `proxy upstream clear --zone` removes one override.
+`proxy list` prints the default list, the overrides, and any zone that
+would be served with no addresses (`no upstreams`). `status` and
+`zone show` print the same gap for each proxy assigned the zone.
 
 The proxy resolves each of those four fields as the zone value, then the
 config default, then a built-in fallback. The type fallback lists every
@@ -138,10 +140,10 @@ The parent TTL wait starts then, because the head end cannot see the parent.
 ## Config document
 
 `GET /v1/config` with `X-ITY-Token`. The body is JSON for that caller:
-generation, the zones it serves, the upstreams it should query, and the
-private keys of keys that are still published. When the proxy has an
-upstream list, those addresses are sent on every zone. Otherwise each zone
-carries its own list. `ETag` is the generation. `Cache-Control: no-store`.
-A zone is omitted until the caller's effective upstream list is non-empty
-and the zone has an active KSK and an active ZSK. The contract is
+generation, the zones it serves, the upstreams it should query for each of
+those zones, and the private keys of keys that are still published. Each
+zone's `upstreams` array is the proxy's override for that zone, or the
+proxy's default list when it has no override. `ETag` is the generation.
+`Cache-Control: no-store`. A zone is omitted until that resolved list is
+non-empty and the zone has an active KSK and an active ZSK. The contract is
 [openapi.yaml](openapi.yaml).

@@ -119,7 +119,7 @@ def test_force_bypasses_the_wait_only(store):
 
 def test_config_hides_inactive_signing_and_removed_keys(store):
     serveable(store)
-    _generation, _updated, document = store.snapshot()
+    _generation, _updated, document = store.snapshot("203.0.113.10")
     zone = document["zones"][0]
     assert zone["rrsig_validity"] == 7200
     assert zone["ttl_cap"] == 300
@@ -129,7 +129,7 @@ def test_config_hides_inactive_signing_and_removed_keys(store):
     assert "private" in roles["zsk"]
 
     store.zsk_start("example.com")
-    _generation, _updated, document = store.snapshot()
+    _generation, _updated, document = store.snapshot("203.0.113.10")
     zsks = [key for key in document["zones"][0]["keys"] if key["role"] == "zsk"]
     assert len(zsks) == 2
     assert sum(key["active"] for key in zsks) == 1
@@ -137,7 +137,7 @@ def test_config_hides_inactive_signing_and_removed_keys(store):
 
     store.zsk_switch("example.com", force=True)
     store.zsk_finish("example.com", force=True)
-    _generation, _updated, document = store.snapshot()
+    _generation, _updated, document = store.snapshot("203.0.113.10")
     zsks = [key for key in document["zones"][0]["keys"] if key["role"] == "zsk"]
     assert len(zsks) == 1
     assert zsks[0]["active"] is True

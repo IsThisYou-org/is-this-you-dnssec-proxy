@@ -103,7 +103,7 @@ def test_etag_and_generation(store, tmp_path):
     assert status == "304 Not Modified"
     assert body == b""
 
-    store.add_upstream("example.com", "192.0.2.2", 5300)
+    store.add_proxy_upstream("203.0.113.10", "192.0.2.2", 5300)
     status, _headers, body = _call(app, "/v1/config", "203.0.113.10", {**headers, "HTTP_IF_NONE_MATCH": etag})
     assert status == "200 OK"
     assert len(json.loads(body)["zones"][0]["upstreams"]) == 2
