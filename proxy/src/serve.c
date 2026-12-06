@@ -292,6 +292,11 @@ int ity_serve(int poll_seconds)
     for (int i = 0; i < ITY_WORKERS; i++)
         pthread_create(&workers[i], NULL, worker, NULL);
     pthread_create(&poller, NULL, poll_config, &poll_seconds);
+    /* The first pass finishes before any query is read, so the smoothed
+     * times and SOA serials exist when answering starts.
+     */
+    if (ity_upstream_start() != 0)
+        ity_log(LOG_ERR, "upstream health checks are not running");
 
     while (!g_stop) {
         struct pollfd pfds[5];
@@ -354,6 +359,7 @@ int ity_serve(int poll_seconds)
     pthread_mutex_lock(&g_qmu);
     pthread_cond_broadcast(&g_qcv);
     pthread_mutex_unlock(&g_qmu);
+    ity_upstream_join();
     for (int i = 0; i < ITY_WORKERS; i++)
         pthread_join(workers[i], NULL);
     pthread_join(poller, NULL);

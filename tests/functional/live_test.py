@@ -8,6 +8,7 @@ import datetime
 import ipaddress
 import os
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -61,8 +62,8 @@ class Unsigned(threading.Thread):
         self.tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.tcp.bind(("127.0.0.1", self.port))
         self.tcp.listen(16)
-        self.udp.settimeout(0.2)
-        self.tcp.settimeout(0.2)
+        self.udp.setblocking(False)
+        self.tcp.setblocking(False)
         self._stop = threading.Event()
         self.soa_minimum = 86400
 
@@ -77,16 +78,30 @@ class Unsigned(threading.Thread):
     def run(self):
         while not self._stop.is_set():
             try:
-                data, peer = self.udp.recvfrom(65535)
-            except TimeoutError:
-                data = None
-            if data:
-                self.udp.sendto(self.answer(data).to_wire(), peer)
-            try:
-                conn, _peer = self.tcp.accept()
-            except TimeoutError:
-                continue
-            threading.Thread(target=self.serve_tcp, args=(conn, ), daemon=True).start()
+                readable, _writable, _errors = select.select([self.udp, self.tcp], [], [], 0.05)
+            except (OSError, ValueError):
+                break
+            if self.udp in readable:
+                while not self._stop.is_set():
+                    try:
+                        data, peer = self.udp.recvfrom(65535)
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        return
+                    try:
+                        self.udp.sendto(self.answer(data).to_wire(), peer)
+                    except OSError:
+                        return
+            if self.tcp in readable:
+                while not self._stop.is_set():
+                    try:
+                        conn, _peer = self.tcp.accept()
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        return
+                    threading.Thread(target=self.serve_tcp, args=(conn, ), daemon=True).start()
 
     def serve_tcp(self, conn):
         conn.settimeout(2)
@@ -384,7 +399,6 @@ def check_overrides(db_path, dns_port, unsigned):
     assert wait_until(hard_fallback)
 
     assert admin_main(["--db", str(db_path), "zone", "add", "other.test"]) == 0
-    assert admin_main(["--db", str(db_path), "upstream", "add", "other.test", "127.0.0.1", str(unsigned.port)]) == 0
     assert admin_main(["--db", str(db_path), "keys", "generate", "other.test"]) == 0
 
     def other_answers():
@@ -428,9 +442,9 @@ def main():
         unsigned.start()
         assert admin_main(["--db", str(db_path), "proxy", "add", "127.0.0.1", TOKEN]) == 0
         assert admin_main(["--db", str(db_path), "zone", "add", "example.test"]) == 0
-        assert admin_main(["--db",
-                           str(db_path), "upstream", "add", "example.test", "127.0.0.1",
-                           str(unsigned.port)]) == 0
+        assert admin_main(
+            ["--db", str(db_path), "proxy", "upstream", "add", "127.0.0.1", "127.0.0.1",
+             str(unsigned.port)]) == 0
         assert admin_main(["--db", str(db_path), "keys", "generate", "example.test"]) == 0
         store = Store(str(db_path))
         app = make_application(store, None)

@@ -23,6 +23,7 @@ void ity_log(int priority, const char *fmt, ...)
         fprintf(stderr, "ity-proxy: ");
         vfprintf(stderr, fmt, ap);
         fputc('\n', stderr);
+        fflush(stderr);
         va_end(ap);
     }
 }

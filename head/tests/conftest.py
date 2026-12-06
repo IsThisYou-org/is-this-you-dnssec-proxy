@@ -30,5 +30,5 @@ def store(tmp_path, clock):
 def serveable(store: Store) -> None:
     store.add_proxy("203.0.113.10", "token-one")
     store.add_zone("example.com")
-    store.add_upstream("example.com", "192.0.2.1")
+    store.add_proxy_upstream("203.0.113.10", "192.0.2.1")
     store.generate_keys("example.com")

@@ -374,9 +374,10 @@ static int load_config(const char *text, size_t length, ity_config **out, char *
             snprintf(err, errlen, "zone %s ttl max outlives the RRSIG", dst->name);
             goto fail;
         }
+        /* The head end sends the list this proxy queries for the zone. */
         size_t nup = ity_json_length(upstreams);
         size_t nkeys = ity_json_length(keys);
-        if (nup < 1 || nup > 8 || nkeys < 1 || nkeys > 8) {
+        if (nup < 1 || nup > ITY_UPSTREAM_MAX || nkeys < 1 || nkeys > 8) {
             snprintf(err, errlen, "zone %s has a bad upstream or key count", dst->name);
             goto fail;
         }
