@@ -86,6 +86,67 @@ def test_schema_1_gains_the_new_columns(tmp_path):
     assert store.get_zone("example.com").ttl_max is None
 
 
+def test_proxy_upstream_list_is_per_caller(store):
+    serveable(store)
+    store.add_zone("bare.example")
+    store.generate_keys("bare.example")
+    store.add_proxy("203.0.113.11", "token-two")
+    store.add_proxy_upstream("203.0.113.10", "198.51.100.8", 5300)
+    _generation, _updated, document = store.snapshot("203.0.113.10")
+    assert [zone["name"] for zone in document["zones"]] == ["bare.example.", "example.com."]
+    assert all(zone["upstreams"] == [{"address": "198.51.100.8", "port": 5300}] for zone in document["zones"])
+    _generation, _updated, other = store.snapshot("203.0.113.11")
+    assert [zone["name"] for zone in other["zones"]] == ["example.com."]
+    assert other["zones"][0]["upstreams"] == [{"address": "192.0.2.1", "port": 53}]
+
+    store.remove_proxy_upstream("203.0.113.10", "198.51.100.8", 5300)
+    assert store.list_proxy_upstreams("203.0.113.10") is None
+    _generation, _updated, restored = store.snapshot("203.0.113.10")
+    assert [zone["name"] for zone in restored["zones"]] == ["example.com."]
+    store.add_proxy_upstream("203.0.113.10", "198.51.100.8", 5300)
+    with pytest.raises(ItyError):
+        store.add_proxy_upstream("203.0.113.10", "198.51.100.8", 5300)
+
+
+def test_proxy_upstream_cap(store):
+    serveable(store)
+    for number in range(1, 9):
+        store.add_proxy_upstream("203.0.113.10", f"192.0.2.{number}")
+    with pytest.raises(ItyError):
+        store.add_proxy_upstream("203.0.113.10", "192.0.2.20")
+
+
+def test_schema_2_gains_proxy_upstreams(tmp_path):
+    path = tmp_path / "schema2.sqlite"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE proxies (
+            id INTEGER PRIMARY KEY, ip TEXT NOT NULL UNIQUE, token TEXT NOT NULL, created INTEGER NOT NULL);
+        CREATE TABLE zones (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, rrsig_validity INTEGER NOT NULL,
+            ttl_cap INTEGER NOT NULL, ds_ttl INTEGER NOT NULL, created INTEGER NOT NULL,
+            apex_types TEXT, below_apex_types TEXT, ttl_max INTEGER, ttl_min INTEGER);
+        CREATE TABLE upstreams (
+            id INTEGER PRIMARY KEY, zone_id INTEGER NOT NULL, address TEXT NOT NULL, port INTEGER NOT NULL);
+        CREATE TABLE keys (
+            id INTEGER PRIMARY KEY, zone_id INTEGER NOT NULL, role TEXT NOT NULL, flags INTEGER NOT NULL,
+            private_b64 TEXT NOT NULL, public_b64 TEXT NOT NULL, created INTEGER NOT NULL, published INTEGER,
+            activated INTEGER, retired INTEGER, removed INTEGER, ds_at_parent INTEGER);
+        """)
+    conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", [("schema", "2"), ("generation", "1"),
+                                                                     ("updated", "1")])
+    conn.commit()
+    conn.close()
+    store = Store(str(path))
+    store.add_proxy("203.0.113.10", "token-one")
+    store.add_proxy_upstream("203.0.113.10", "192.0.2.8")
+    listed = store.list_proxy_upstreams("203.0.113.10")
+    assert len(listed) == 1
+    assert listed[0].address == "192.0.2.8"
+    assert listed[0].port == 53
+
+
 def test_admin_commands(store, capsys):
     serveable(store)
     assert main(["--db", store.path, "defaults", "set", "--below-apex-types", "TXT,CNAME", "--ttl-max", "100"]) == 0
@@ -97,3 +158,11 @@ def test_admin_commands(store, capsys):
     assert [zone["name"] for zone in document["zones"]] == ["example.com."]
     assert document["zones"][0]["apex_types"] == ["SOA", "NS"]
     assert document["defaults"]["ttl_max"] == 100
+    assert main(["--db", store.path, "proxy", "upstream", "add", "203.0.113.10", "198.51.100.8", "5300"]) == 0
+    assert "198.51.100.8:5300" in capsys.readouterr().out
+    assert main(["--db", store.path, "proxy", "list"]) == 0
+    listing = capsys.readouterr().out
+    assert "198.51.100.8:5300" in listing
+    assert main(["--db", store.path, "proxy", "upstream", "clear", "203.0.113.10"]) == 0
+    assert "zone's upstream list" in capsys.readouterr().out
+    assert main(["--db", store.path, "proxy", "upstream", "clear", "203.0.113.10"]) == 1

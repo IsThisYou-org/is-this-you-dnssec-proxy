@@ -115,28 +115,99 @@ static size_t udp_limit(const ldns_pkt *query)
     return size;
 }
 
-static int emit(const ldns_pkt *query, ldns_pkt *reply, int udp, int dobit, uint8_t **out, size_t *outlen)
+static ldns_rr_list *section_list(ldns_pkt *reply, ldns_pkt_section section)
+{
+    if (section == LDNS_SECTION_ANSWER)
+        return ldns_pkt_answer(reply);
+    if (section == LDNS_SECTION_AUTHORITY)
+        return ldns_pkt_authority(reply);
+    return ldns_pkt_additional(reply);
+}
+
+/* ldns keeps section counts apart from the record lists, and the wire
+ * writer trusts the counts. Dropping a record has to update them. The
+ * EDNS OPT is not in the additional list; the writer adds it and counts it.
+ */
+static void sync_section_counts(ldns_pkt *reply)
+{
+    ldns_rr_list *answers = ldns_pkt_answer(reply);
+    ldns_rr_list *authority = ldns_pkt_authority(reply);
+    ldns_rr_list *additional = ldns_pkt_additional(reply);
+    ldns_pkt_set_ancount(reply, answers ? (uint16_t)ldns_rr_list_rr_count(answers) : 0);
+    ldns_pkt_set_nscount(reply, authority ? (uint16_t)ldns_rr_list_rr_count(authority) : 0);
+    ldns_pkt_set_arcount(reply, additional ? (uint16_t)ldns_rr_list_rr_count(additional) : 0);
+}
+
+static int render(ldns_pkt *reply, uint8_t **wire, size_t *wirelen)
+{
+    *wire = NULL;
+    *wirelen = 0;
+    sync_section_counts(reply);
+    if (ldns_pkt2wire(wire, reply, wirelen) != LDNS_STATUS_OK) {
+        free(*wire);
+        *wire = NULL;
+        *wirelen = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static int drop_last(ldns_pkt *reply, ldns_pkt_section section)
+{
+    ldns_rr_list *list = section_list(reply, section);
+    ldns_rr *rr;
+    if (!list || ldns_rr_list_rr_count(list) == 0)
+        return 0;
+    rr = ldns_rr_list_pop_rr(list);
+    ldns_rr_free(rr);
+    return 1;
+}
+
+/* Drop whole records from the end of additional, then authority, then
+ * the answer, until the message fits. The question, rcode, and EDNS OPT
+ * stay. TC is set because a record was removed.
+ */
+static int truncate_reply(ldns_pkt *reply, size_t limit, uint8_t **wire, size_t *wirelen)
+{
+    ldns_pkt_section order[3] = {LDNS_SECTION_ADDITIONAL, LDNS_SECTION_AUTHORITY, LDNS_SECTION_ANSWER};
+    ldns_pkt_set_tc(reply, true);
+    for (int s = 0; s < 3; s++) {
+        while (drop_last(reply, order[s])) {
+            if (render(reply, wire, wirelen) != 0)
+                return -1;
+            if (*wirelen <= limit)
+                return 0;
+            free(*wire);
+            *wire = NULL;
+        }
+    }
+    if (render(reply, wire, wirelen) != 0)
+        return -1;
+    if (*wirelen > limit) {
+        free(*wire);
+        *wire = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static int emit(const ldns_pkt *query, ldns_pkt *reply, int udp, uint8_t **out, size_t *outlen)
 {
     uint8_t *wire = NULL;
     size_t wirelen = 0;
+    size_t limit;
     if (!reply)
         return -1;
-    if (ldns_pkt2wire(&wire, reply, &wirelen) != LDNS_STATUS_OK) {
+    limit = udp ? udp_limit(query) : 65535;
+    if (render(reply, &wire, &wirelen) != 0) {
         ldns_pkt_free(reply);
         return -1;
     }
-    size_t limit = udp ? udp_limit(query) : 65535;
-    if (wirelen > limit) {
+    if (udp && wirelen > limit) {
         free(wire);
         wire = NULL;
-        ldns_pkt_free(reply);
-        reply = base_reply(query, LDNS_RCODE_NOERROR, 1);
-        if (!reply)
-            return -1;
-        ldns_pkt_set_tc(reply, true);
-        if (ldns_pkt_edns(query))
-            apply_edns(reply, dobit, 0, NULL, 0);
-        if (ldns_pkt2wire(&wire, reply, &wirelen) != LDNS_STATUS_OK) {
+        wirelen = 0;
+        if (truncate_reply(reply, limit, &wire, &wirelen) != 0) {
             ldns_pkt_free(reply);
             return -1;
         }
@@ -156,7 +227,7 @@ static int simple(const ldns_pkt *query, int rcode, int aa, int udp, const uint8
         return -1;
     if (ede || ldns_pkt_edns(query))
         apply_edns(reply, dobit, 0, ede, ede_len);
-    return emit(query, reply, udp, dobit, out, outlen);
+    return emit(query, reply, udp, out, outlen);
 }
 
 static int push_signed(ity_zone *zone, ldns_pkt *reply, ldns_pkt_section section, ldns_rr_list *owned, int use_ksk)
@@ -262,7 +333,7 @@ static int answer_dnskey(ity_zone *zone, const ldns_pkt *query, int udp, uint8_t
     }
     if (ldns_pkt_edns(query))
         apply_edns(reply, dobit, 0, NULL, 0);
-    return emit(query, reply, udp, dobit, out, outlen);
+    return emit(query, reply, udp, out, outlen);
 }
 
 static int answer_groups(ity_zone *zone, ldns_pkt *reply, ldns_pkt_section section, ldns_rr_list *rrs, int use_ksk)
@@ -379,7 +450,7 @@ static int answer_negative(ity_zone *zone, const ldns_pkt *query, ldns_pkt *up, 
     }
     if (ldns_pkt_edns(query) || set_co)
         apply_edns(reply, dobit, set_co, NULL, 0);
-    return emit(query, reply, udp, dobit, out, outlen);
+    return emit(query, reply, udp, out, outlen);
 }
 
 static int in_bailiwick(const ldns_rdf *name, const ldns_rdf *apex)
@@ -482,7 +553,7 @@ static int answer_referral(ity_zone *zone, const ldns_pkt *query, ldns_pkt *up, 
     ldns_rr_list_free(extra);
     if (ldns_pkt_edns(query))
         apply_edns(reply, dobit, 0, NULL, 0);
-    return emit(query, reply, udp, dobit, out, outlen);
+    return emit(query, reply, udp, out, outlen);
 }
 
 static int answer_positive(ity_zone *zone, const ldns_pkt *query, ldns_pkt *up, int dobit, int udp, uint8_t **out,
@@ -501,7 +572,7 @@ static int answer_positive(ity_zone *zone, const ldns_pkt *query, ldns_pkt *up, 
     }
     if (ldns_pkt_edns(query))
         apply_edns(reply, dobit, 0, NULL, 0);
-    return emit(query, reply, udp, dobit, out, outlen);
+    return emit(query, reply, udp, out, outlen);
 }
 
 static int answer_passthrough(ity_zone *zone, const ldns_pkt *query, ldns_pkt *up, int udp, uint8_t **out,
@@ -520,7 +591,7 @@ static int answer_passthrough(ity_zone *zone, const ldns_pkt *query, ldns_pkt *u
     }
     if (ldns_pkt_edns(query))
         apply_edns(reply, dobit, 0, NULL, 0);
-    return emit(query, reply, udp, dobit, out, outlen);
+    return emit(query, reply, udp, out, outlen);
 }
 
 static int raw_formerr(const uint8_t *query, size_t query_length, uint8_t **out, size_t *outlen)

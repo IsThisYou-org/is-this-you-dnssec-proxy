@@ -31,7 +31,7 @@ extern const ity_dnssec_alg ity_dnssec;
 #define ITY_CO_BIT 0x4000u
 #define ITY_NXNAME 128
 #define ITY_EDE_INVALID_QUERY 30
-#define ITY_UPSTREAM_TIMEOUT_MS 1500
+#define ITY_UPSTREAM_MAX 8
 #define ITY_HTTP_TIMEOUT_MS 10000
 
 typedef struct {
@@ -94,6 +94,10 @@ int ity_http_configure(const char *url, const char *token, const char *ca_file);
 int ity_fetch_install(int *http_status);
 
 ldns_pkt *ity_upstream_query(ity_zone *zone, const ldns_rdf *qname, ldns_rr_type qtype);
+
+/* Check every upstream once, then every 30 seconds until join. */
+int ity_upstream_start(void);
+void ity_upstream_join(void);
 
 void ity_install_signals(void);
 int ity_stopping(void);

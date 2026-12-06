@@ -59,6 +59,45 @@ Other environment variables, all optional: `ITY_CA_FILE` (default system CA
 bundle), `ITY_LISTEN_ADDR`, `ITY_LISTEN_PORT` (default 53). RRSIG lifetime,
 TTL cap, upstreams, and keys come from the head end, not from the environment.
 
+## Upstreams
+
+The head end sends the unsigned servers for each zone. A proxy that has its
+own upstream list receives that list on every zone and queries those servers
+for all of them: the local copy, and the remote copies it should still try.
+A proxy without its own list queries the list stored on each zone. At most
+8 addresses are accepted on a zone.
+
+The proxy keeps a smoothed round-trip time for each server. A query is sent
+to one server chosen at random from those whose smoothed time is close to
+the fastest: within half of that time, or within 1 ms when that half is
+smaller. The timeout for that attempt is the smoothed time plus four times
+the measured variance, never shorter than 50 ms or longer than 1 s. The
+first sample is stored as-is. Until then the server is treated as 100 ms,
+so unmeasured servers share queries. A timeout, a connection error,
+SERVFAIL, or REFUSED raises that server's selection value and doubles its
+timeout, and the query continues with the next server. TCP is opened to an
+upstream when its UDP answer has the TC bit. That attempt waits three times
+the UDP timeout, at least 200 ms and at most 1 s.
+
+Every server is checked before the proxy answers any query, and then every
+30 seconds, including servers that queries are not using. The check is a
+SOA query for the zone apex and waits up to 1 second. Its round trip updates
+the smoothed time. A failed check leaves the server out of query selection
+until a later check succeeds. The SOA serial is compared using RFC 1982
+arithmetic. The newest serial among the servers that answered is kept, and
+a server whose serial is behind that one is left out until a check shows it
+has caught up. A server that did not answer does not hold the others back.
+
+## Client UDP size
+
+A UDP answer larger than the buffer the client advertised is truncated to
+whole records and the TC bit is set, so the client retries over TCP. With
+no EDNS the buffer is 512 bytes. With EDNS it is the client's advertised
+size, at least 512 and at most 1232. Records are removed from the end of
+the additional section, then authority, then the answer, until the message
+fits. The question, the response code, and the EDNS OPT record stay. A TCP
+answer is the full message, up to 65535 bytes.
+
 ## Syslog
 
 `/usr/local/bin/start_syslog` is the standard one:

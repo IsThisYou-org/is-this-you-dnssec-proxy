@@ -35,16 +35,20 @@ info:
     `hmac.compare_digest` to the token stored for that client IP. A missing
     or empty header fails the comparison. The admin CLI's token shape
     (8–128 characters from `[A-Za-z0-9._:-]`) is not checked again on this
-    request. Every authenticated caller receives the same document: all
-    serveable zones, including private keys. The body is not filtered by
-    caller.
+    request. The document is built for that caller and includes private
+    keys. Two callers can receive different zones and different upstream
+    lists. `ETag` is still the store generation, so each caller revalidates
+    its own document when any store write bumps the generation.
 
-    A zone is included only when it has at least one upstream and, among keys
-    with a publish time and no removal time, both an active KSK and an active
-    ZSK. Active means activated is set and retired is not. Zones are ordered
-    by name. Upstreams are ordered by address string, then port. Keys are
+    A zone is included when the caller's effective upstream list is non-empty
+    and, among keys with a publish time and no removal time, both an active
+    KSK and an active ZSK are present. Active means activated is set and
+    retired is not. The effective list is the proxy's own upstream list when
+    that proxy has one, and the zone's upstream list otherwise. The proxy
+    list is written on every zone in this document. Zones are ordered by
+    name. Upstreams are ordered by address string, then port. Keys are
     ordered by created time, then row id. A proxy with no zone list receives
-    every serveable zone. A proxy with a list receives only those zones.
+    every such zone. A proxy with a zone list receives only those zones.
 
     `defaults` is omitted when nothing is set. On a zone, `apex_types`,
     `below_apex_types`, `ttl_max`, and `ttl_min` are omitted when that zone
@@ -439,6 +443,11 @@ components:
         upstreams:
           type: array
           minItems: 1
+          description: >
+            The caller's effective upstream list. When the authenticated
+            proxy has its own upstream list, that list is written here on
+            every zone. Otherwise this is the zone's list. Ordered by
+            address, then port.
           items:
             $ref: "#/components/schemas/Upstream"
         keys:

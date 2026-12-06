@@ -40,12 +40,14 @@ jobs:
         run: python -m pip install -r head/requirements-dev.txt
       - name: build and unit-test the proxy
         run: make -C proxy && make -C proxy test
-      - name: ruff and yapf on the live test
+      - name: ruff and yapf on the live tests
         run: |
-          ruff check --config head/pyproject.toml tests/functional/live_test.py
-          yapf --style head/pyproject.toml --diff tests/functional/live_test.py
+          ruff check --config head/pyproject.toml tests/functional/live_test.py tests/functional/upstream_test.py
+          yapf --style head/pyproject.toml --diff tests/functional/live_test.py tests/functional/upstream_test.py
       - name: live signing test
         run: python tests/functional/live_test.py
+      - name: upstream selection test
+        run: python tests/functional/upstream_test.py
 
   images:
     runs-on: ubuntu-latest
