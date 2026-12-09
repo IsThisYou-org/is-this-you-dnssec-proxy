@@ -252,8 +252,9 @@ components:
       description: >
         The current document. Body bytes are pretty-printed JSON with sorted
         object keys and a trailing newline. The example key material is the
-        base64 of zero bytes, to show the shape. The server generates real
-        P-384 keys and does not emit zeros.
+        base64 of zero bytes, to show the shape of an algorithm 13 key. The
+        server generates real keys for the zone's algorithm and does not
+        emit zeros.
       headers:
         Content-Type:
           $ref: "#/components/headers/JsonContentType"
@@ -275,22 +276,22 @@ components:
               - keys:
                   - activated: 1700000000
                     active: true
-                    algorithm: 14
+                    algorithm: 13
                     created: 1700000000
                     flags: 256
-                    private: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-                    public: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+                    private: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+                    public: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
                     published: 1700000000
                     removed: null
                     retired: null
                     role: zsk
                   - activated: 1700000000
                     active: true
-                    algorithm: 14
+                    algorithm: 13
                     created: 1700000000
                     flags: 257
-                    private: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-                    public: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+                    private: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+                    public: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
                     published: 1700000000
                     removed: null
                     retired: null
@@ -533,20 +534,22 @@ components:
           description: 257 for a KSK and 256 for a ZSK, as written with the key.
         algorithm:
           type: integer
-          const: 14
+          enum: [13, 14]
           description: >
-            ECDSA P-384 with SHA-384 (RFC 6605). The serializer always
-            writes 14. The KSK and the ZSK use this same algorithm.
+            ECDSA P-256 with SHA-256 (13) or ECDSA P-384 with SHA-384 (14),
+            RFC 6605. Every key in the zone uses the zone's algorithm. A
+            new zone defaults to 13.
         private:
           type: string
           description: >
-            Standard base64, with padding, of the 48-byte big-endian ECDSA
-            P-384 private scalar.
+            Standard base64, with padding, of the big-endian ECDSA private
+            scalar. 32 bytes for algorithm 13 and 48 bytes for algorithm 14.
         public:
           type: string
           description: >
-            Standard base64, with padding, of the 96-byte X||Y public key
-            used in the DNSKEY RDATA.
+            Standard base64, with padding, of the X||Y public key used in
+            the DNSKEY RDATA. 64 bytes for algorithm 13 and 96 bytes for
+            algorithm 14.
         created:
           type: integer
           description: Unix seconds when the key row was inserted.

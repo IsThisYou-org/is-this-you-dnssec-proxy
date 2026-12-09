@@ -2,11 +2,13 @@
 
 Do53 front end. It forwards each query to the zone's unsigned authoritative
 server, keeps that server's TTLs (capped), and DNSSEC-signs the answer.
-ECDSA P-384 with SHA-384 (DNSSEC algorithm 14, RFC 6605). The KSK and the
-ZSK use that same algorithm. The KSK signs the DNSKEY RRset. One ZSK signs
-everything else. Signatures are 96 octets, r then s. Extra ZSKs may be
-published and not signing, and more than one KSK may sign DNSKEY, as the
-head end directs during rollover.
+Each zone uses the algorithm on its keys: ECDSA P-256 with SHA-256 (DNSSEC
+algorithm 13, RFC 6605) or ECDSA P-384 with SHA-384 (algorithm 14). The KSK
+and the ZSK use that same algorithm. The KSK signs the DNSKEY RRset. One
+ZSK signs everything else. Signatures are r then s, 64 octets for algorithm
+13 and 96 octets for algorithm 14. Extra ZSKs may be published and not
+signing, and more than one KSK may sign DNSKEY, as the head end directs
+during rollover.
 
 Keys and config live only in memory. Nothing under `/opt/data` is a key.
 

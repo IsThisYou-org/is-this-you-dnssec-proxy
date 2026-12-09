@@ -8,27 +8,44 @@
 #include <string.h>
 
 /* ldns 1.8 signs ECDSA with the OpenSSL EC_KEY held inside an EVP_PKEY.
- * It picks the hash from the algorithm number (SHA-384 for algorithm 14)
- * and sizes r and s from the curve NID, so the key is built as an EC_KEY
- * rather than a provider-only EVP key.
+ * It picks the hash from the algorithm number (SHA-256 for 13, SHA-384
+ * for 14) and sizes r and s from the curve NID, so the key is built as
+ * an EC_KEY rather than a provider-only EVP key.
  *
- * This is the only algorithm. RFC 4035 requires the KSK and the ZSK of a
- * zone to use one algorithm, and the proxy does not offer a choice.
- * scalar_octets is the private scalar and each of r and s. The DNS public
- * key (X||Y) and the signature (r||s) are both twice that.
+ * A zone uses one of these. RFC 4035 requires its KSK and ZSK to share
+ * that algorithm. The head end chooses it. scalar_octets is the private
+ * scalar and each of r and s. The DNS public key (X||Y) and the
+ * signature (r||s) are both twice that.
  */
-const ity_dnssec_alg ity_dnssec = {
-    .number = 14, /* ECDSAP384SHA384, RFC 6605 */
-    .curve_nid = NID_secp384r1,
-    .scalar_octets = 48,
-    .ldns_algorithm = LDNS_SIGN_ECDSAP384SHA384,
+static const ity_dnssec_alg ity_algs[] = {
+    {
+        .number = 13, /* ECDSAP256SHA256, RFC 6605 */
+        .curve_nid = NID_X9_62_prime256v1,
+        .scalar_octets = 32,
+        .ldns_algorithm = LDNS_SIGN_ECDSAP256SHA256,
+    },
+    {
+        .number = 14, /* ECDSAP384SHA384, RFC 6605 */
+        .curve_nid = NID_secp384r1,
+        .scalar_octets = 48,
+        .ldns_algorithm = LDNS_SIGN_ECDSAP384SHA384,
+    },
 };
 
-ldns_key *ity_key_from_raw(const uint8_t *private_key, size_t private_length, const uint8_t *public_key,
-                           size_t public_length, uint16_t flags, ldns_rdf *apex)
+const ity_dnssec_alg *ity_dnssec_by_number(int number)
 {
-    size_t public_octets = ity_dnssec.scalar_octets * 2;
-    size_t encoded_size = 1 + public_octets;
+    for (size_t i = 0; i < sizeof ity_algs / sizeof ity_algs[0]; i++) {
+        if (ity_algs[i].number == number)
+            return &ity_algs[i];
+    }
+    return NULL;
+}
+
+ldns_key *ity_key_from_raw(const ity_dnssec_alg *alg, const uint8_t *private_key, size_t private_length,
+                           const uint8_t *public_key, size_t public_length, uint16_t flags, ldns_rdf *apex)
+{
+    size_t public_octets;
+    size_t encoded_size;
     EC_KEY *ec = NULL;
     BIGNUM *scalar = NULL;
     EC_POINT *point = NULL;
@@ -40,12 +57,14 @@ ldns_key *ity_key_from_raw(const uint8_t *private_key, size_t private_length, co
     unsigned char *encoded = NULL;
     size_t encoded_length = 0;
 
-    if (!private_key || !public_key || !apex)
+    if (!alg || !private_key || !public_key || !apex)
         return NULL;
-    if (private_length != ity_dnssec.scalar_octets || public_length != public_octets)
+    public_octets = alg->scalar_octets * 2;
+    encoded_size = 1 + public_octets;
+    if (private_length != alg->scalar_octets || public_length != public_octets)
         return NULL;
 
-    ec = EC_KEY_new_by_curve_name(ity_dnssec.curve_nid);
+    ec = EC_KEY_new_by_curve_name(alg->curve_nid);
     scalar = BN_bin2bn(private_key, (int)private_length, NULL);
     if (!ec || !scalar)
         goto done;
@@ -71,7 +90,7 @@ ldns_key *ity_key_from_raw(const uint8_t *private_key, size_t private_length, co
     key = ldns_key_new();
     if (!key)
         goto done;
-    ldns_key_set_algorithm(key, ity_dnssec.ldns_algorithm);
+    ldns_key_set_algorithm(key, alg->ldns_algorithm);
     ldns_key_set_flags(key, flags);
     ldns_key_set_evp_key(key, pkey);
     pkey = NULL;

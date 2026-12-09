@@ -83,6 +83,7 @@ def test_schema_1_gains_the_new_columns(tmp_path):
     store.add_zone("example.com")
     assert store.get_zone("example.com").apex_types is None
     assert store.get_zone("example.com").ttl_max is None
+    assert store.get_zone("example.com").algorithm == 13
 
 
 def test_proxy_upstream_override_wins_for_one_zone(store):

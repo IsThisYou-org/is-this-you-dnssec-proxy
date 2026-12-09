@@ -1,7 +1,8 @@
 # ity-head
 
-Head end for the signing proxies. It generates ECDSA P-384 KSKs and ZSKs
-(DNSSEC algorithm 14, RFC 6605), stores them under `/opt/data`, and serves
+Head end for the signing proxies. It generates a KSK and a ZSK for each
+zone, ECDSA P-256 (DNSSEC algorithm 13, RFC 6605) unless the zone selects
+algorithm 14 (ECDSA P-384). It stores the keys under `/opt/data`, and serves
 each proxy its zones, upstreams, private keys, and lifetimes over HTTP.
 James's nginx terminates TLS in front and is expected to reject a bad token
 before the request is proxied. The head end checks the token again.
@@ -60,6 +61,7 @@ and does not write a PID file.
 ity-admin proxy add 203.0.113.10 the-token
 ity-admin proxy remove 203.0.113.10
 ity-admin zone add example.com
+ity-admin zone add wide.example --algorithm 14
 ity-admin zone tune example.com --ds-ttl 3600
 ity-admin zone tune example.com --apex-types SOA,NS,DNSKEY,TXT,CAA,MX --below-apex-types TXT,CNAME --ttl-max 300 --ttl-min 30
 ity-admin defaults set --below-apex-types TXT --ttl-max 300
@@ -82,6 +84,12 @@ Tokens are 8–128 characters from `[A-Za-z0-9._:-]`, one per proxy IP.
 Defaults are RRSIG validity 7200 seconds, TTL cap 300 seconds, and parent DS
 TTL 3600 seconds. The TTL cap plus the proxy's fixed 300 second clock skew
 must not exceed the RRSIG validity.
+
+`zone add --algorithm` is 13 or 14. 13 is ECDSA P-256 with SHA-256. 14 is
+ECDSA P-384 with SHA-384. The default is 13. The KSK and the ZSK use the
+zone's algorithm, and every key generated for the zone uses it, including
+rollover keys. `zone tune --algorithm` changes it only before the zone has
+keys. Any other value is rejected.
 
 `zone tune` can also set `apex_types`, `below_apex_types`, `ttl_max`, and
 `ttl_min`, or clear one with `--clear-apex-types` and the matching flags.
@@ -141,8 +149,9 @@ The parent TTL wait starts then, because the head end cannot see the parent.
 
 `GET /v1/config` with `X-ITY-Token`. The body is JSON for that caller:
 generation, the zones it serves, the upstreams it should query for each of
-those zones, and the private keys of keys that are still published. Each
-zone's `upstreams` array is the proxy's override for that zone, or the
+those zones, and the private keys of keys that are still published. Every
+key in a zone carries that zone's algorithm, 13 or 14. The zone's
+`upstreams` array is the proxy's override for that zone, or the
 proxy's default list when it has no override. `ETag` is the generation.
 `Cache-Control: no-store`. A zone is omitted until that resolved list is
 non-empty and the zone has an active KSK and an active ZSK. The contract is

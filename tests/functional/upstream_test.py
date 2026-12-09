@@ -298,8 +298,8 @@ def assert_truncated(port, payload, keys):
     tcp_set = tcp.find_rrset(tcp.answer, BIG, dns.rdataclass.IN, dns.rdatatype.TXT)
     tcp_sig = tcp.find_rrset(tcp.answer, BIG, dns.rdataclass.IN, dns.rdatatype.RRSIG, dns.rdatatype.TXT)
     dns.dnssec.validate(tcp_set, tcp_sig, {ORIGIN: keys})
-    assert tcp_sig[0].algorithm == 14
-    assert len(tcp_sig[0].signature) == 96
+    assert tcp_sig[0].algorithm == 13
+    assert len(tcp_sig[0].signature) == 64
 
 
 def main():
