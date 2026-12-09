@@ -9,7 +9,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 from ity.errors import ItyError
-from ity.keys import DNSSEC, KSK_FLAGS, ZSK_FLAGS, generate_key
+from ity.keys import (
+    DEFAULT_ALGORITHM,
+    KSK_FLAGS,
+    ZSK_FLAGS,
+    decode_private,
+    decode_public,
+    generate_key,
+    require_algorithm,
+)
 from ity.limits import (
     DEFAULT_DS_TTL,
     DEFAULT_RRSIG_VALIDITY,
@@ -27,7 +35,8 @@ from ity.nginxmap import atomic_write, render_map
 from ity.rollover import KeyView, Step, Timing, ksk_step, require_step, zsk_step
 from ity.rrtypes import format_type_list
 
-_ZONE_COLUMNS = ("name, rrsig_validity, ttl_cap, ds_ttl, created, apex_types, below_apex_types, ttl_max, ttl_min")
+_ZONE_COLUMNS = (
+    "name, rrsig_validity, ttl_cap, ds_ttl, created, apex_types, below_apex_types, ttl_max, ttl_min, algorithm")
 _DEFAULT_APEX = "default_apex_types"
 _DEFAULT_BELOW = "default_below_apex_types"
 _DEFAULT_TTL_MAX = "default_ttl_max"
@@ -56,7 +65,8 @@ CREATE TABLE IF NOT EXISTS zones (
     apex_types TEXT,
     below_apex_types TEXT,
     ttl_max INTEGER,
-    ttl_min INTEGER
+    ttl_min INTEGER,
+    algorithm INTEGER NOT NULL DEFAULT 13 CHECK (algorithm IN (13, 14))
 );
 CREATE TABLE IF NOT EXISTS proxy_zones (
     proxy_id INTEGER NOT NULL REFERENCES proxies(id) ON DELETE CASCADE,
@@ -109,6 +119,7 @@ class Zone:
     ttl_cap: int
     ds_ttl: int
     created: int
+    algorithm: int
     apex_types: str | None = None
     below_apex_types: str | None = None
     ttl_max: int | None = None
@@ -218,14 +229,17 @@ class Store:
         rrsig_validity: int = DEFAULT_RRSIG_VALIDITY,
         ttl_cap: int = DEFAULT_TTL_CAP,
         ds_ttl: int = DEFAULT_DS_TTL,
+        algorithm: int = DEFAULT_ALGORITHM,
     ) -> str:
         zone = canonical_zone(name)
         check_timings(rrsig_validity, ttl_cap, ds_ttl)
+        chosen = require_algorithm(algorithm).number
         with self._tx(True) as conn:
             try:
                 conn.execute(
-                    "INSERT INTO zones (name, rrsig_validity, ttl_cap, ds_ttl, created) VALUES (?, ?, ?, ?, ?)",
-                    (zone, rrsig_validity, ttl_cap, ds_ttl, self._now()),
+                    "INSERT INTO zones (name, rrsig_validity, ttl_cap, ds_ttl, created, algorithm) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (zone, rrsig_validity, ttl_cap, ds_ttl, self._now(), chosen),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ItyError(f"zone {zone} already exists") from exc
@@ -247,8 +261,10 @@ class Store:
         clear_below_apex_types: bool = False,
         clear_ttl_max: bool = False,
         clear_ttl_min: bool = False,
+        algorithm: int | None = None,
     ) -> None:
         zone = self.get_zone(name)
+        chosen = zone.algorithm if algorithm is None else require_algorithm(algorithm).number
         rrsig = zone.rrsig_validity if rrsig_validity is None else rrsig_validity
         ttl = zone.ttl_cap if ttl_cap is None else ttl_cap
         parent = zone.ds_ttl if ds_ttl is None else ds_ttl
@@ -266,10 +282,15 @@ class Store:
         _check_ttl_number(maximum, "ttl max")
         _check_ttl_number(minimum, "ttl min")
         with self._tx(True) as conn:
+            if chosen != zone.algorithm:
+                zone_id = self._zone_id(conn, zone.name)
+                existing = conn.execute("SELECT COUNT(*) AS n FROM keys WHERE zone_id = ?", (zone_id, )).fetchone()
+                if existing["n"]:
+                    raise ItyError(f"{zone.name} already has keys; KSK and ZSK stay on algorithm {zone.algorithm}")
             conn.execute(
                 "UPDATE zones SET rrsig_validity = ?, ttl_cap = ?, ds_ttl = ?, apex_types = ?, "
-                "below_apex_types = ?, ttl_max = ?, ttl_min = ? WHERE name = ?",
-                (rrsig, ttl, parent, apex, below, maximum, minimum, zone.name),
+                "below_apex_types = ?, ttl_max = ?, ttl_min = ?, algorithm = ? WHERE name = ?",
+                (rrsig, ttl, parent, apex, below, maximum, minimum, chosen, zone.name),
             )
             self._check_effective_ttl(conn, zone.name)
             self._bump(conn)
@@ -437,8 +458,8 @@ class Store:
 
     def generate_keys(self, name: str) -> None:
         zone = self.get_zone(name)
-        private_k, public_k = generate_key()
-        private_z, public_z = generate_key()
+        private_k, public_k = generate_key(zone.algorithm)
+        private_z, public_z = generate_key(zone.algorithm)
         with self._tx(True) as conn:
             zone_id = self._zone_id(conn, zone.name)
             existing = conn.execute("SELECT COUNT(*) AS n FROM keys WHERE zone_id = ?", (zone_id, )).fetchone()
@@ -580,7 +601,7 @@ class Store:
     def _zsk_start(self, conn: sqlite3.Connection, zone: Zone, keys: list[Key]) -> None:
         timing = _timing(zone)
         require_step("ZSK", zsk_step([key.view() for key in keys], timing), "zsk start", self._now(), False)
-        private_b, public_b = generate_key()
+        private_b, public_b = generate_key(zone.algorithm)
         self._insert_key(conn,
                          self._zone_id(conn, zone.name),
                          "zsk",
@@ -610,7 +631,7 @@ class Store:
     def _ksk_start(self, conn: sqlite3.Connection, zone: Zone, keys: list[Key]) -> None:
         timing = _timing(zone)
         require_step("KSK", ksk_step([key.view() for key in keys], timing), "ksk start", self._now(), False)
-        private_b, public_b = generate_key()
+        private_b, public_b = generate_key(zone.algorithm)
         self._insert_key(conn,
                          self._zone_id(conn, zone.name),
                          "ksk",
@@ -733,6 +754,10 @@ class Store:
                 continue
             if not upstreams:
                 continue
+            algorithm = require_algorithm(row["algorithm"]).number
+            for key in published:
+                decode_private(key.private_b64, algorithm)
+                decode_public(key.public_b64, algorithm)
             document = {
                 "name": row["name"],
                 "rrsig_validity": row["rrsig_validity"],
@@ -741,7 +766,7 @@ class Store:
                     "address": item["address"],
                     "port": item["port"]
                 } for item in upstreams],
-                "keys": [_key_json(key) for key in published],
+                "keys": [_key_json(key, algorithm) for key in published],
             }
             _put_optional(document, row)
             zones.append(document)
@@ -823,7 +848,7 @@ class Store:
             conn.executescript(_SCHEMA)
             found = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
             if found is None:
-                self._set_meta(conn, "schema", "4")
+                self._set_meta(conn, "schema", "5")
                 self._set_meta(conn, "generation", "0")
                 self._set_meta(conn, "updated", "0")
             elif found["value"] == "1":
@@ -832,11 +857,16 @@ class Store:
                 conn.execute("ALTER TABLE zones ADD COLUMN ttl_max INTEGER")
                 conn.execute("ALTER TABLE zones ADD COLUMN ttl_min INTEGER")
                 conn.execute("DROP TABLE IF EXISTS upstreams")
-                self._set_meta(conn, "schema", "4")
+                _migrate_algorithm(conn)
+                self._set_meta(conn, "schema", "5")
             elif found["value"] in ("2", "3"):
                 conn.execute("DROP TABLE IF EXISTS upstreams")
-                self._set_meta(conn, "schema", "4")
-            elif found["value"] != "4":
+                _migrate_algorithm(conn)
+                self._set_meta(conn, "schema", "5")
+            elif found["value"] == "4":
+                _migrate_algorithm(conn)
+                self._set_meta(conn, "schema", "5")
+            elif found["value"] != "5":
                 raise ItyError(f"unsupported database schema {found['value']}")
         finally:
             conn.close()
@@ -898,13 +928,22 @@ def _timing(zone: Zone) -> Timing:
     return Timing(ttl_cap=zone.ttl_cap, rrsig_validity=zone.rrsig_validity, ds_ttl=zone.ds_ttl)
 
 
+def _migrate_algorithm(conn: sqlite3.Connection) -> None:
+    """Add the per-zone algorithm. A zone that already has keys keeps P-384."""
+    conn.execute("ALTER TABLE zones ADD COLUMN algorithm INTEGER NOT NULL DEFAULT 13 "
+                 "CHECK (algorithm IN (13, 14))")
+    conn.execute("UPDATE zones SET algorithm = 14 WHERE id IN (SELECT DISTINCT zone_id FROM keys)")
+
+
 def _zone(row: sqlite3.Row) -> Zone:
+    algorithm = require_algorithm(row["algorithm"]).number
     return Zone(
         name=row["name"],
         rrsig_validity=row["rrsig_validity"],
         ttl_cap=row["ttl_cap"],
         ds_ttl=row["ds_ttl"],
         created=row["created"],
+        algorithm=algorithm,
         apex_types=row["apex_types"],
         below_apex_types=row["below_apex_types"],
         ttl_max=row["ttl_max"],
@@ -998,12 +1037,12 @@ def _pair(keys: list[Key]) -> tuple[Key, Key]:
     return ordered[0], ordered[1]
 
 
-def _key_json(key: Key) -> dict:
+def _key_json(key: Key, algorithm: int) -> dict:
     return {
         "role": key.role,
         "active": key.active,
         "flags": key.flags,
-        "algorithm": DNSSEC.number,
+        "algorithm": algorithm,
         "private": key.private_b64,
         "public": key.public_b64,
         "created": key.created,

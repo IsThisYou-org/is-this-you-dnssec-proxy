@@ -42,6 +42,7 @@ from ity.cli import main as admin_main
 from ity.store import Store
 
 ORIGIN = dns.name.from_text("example.test.")
+WIDE = dns.name.from_text("wide.test.")
 OTHER = dns.name.from_text("other.test.")
 WWW = dns.name.from_text("www.example.test.")
 ALIAS = dns.name.from_text("alias.example.test.")
@@ -133,6 +134,16 @@ class Unsigned(threading.Thread):
         question = query.question[0]
         response = dns.message.make_response(query)
         name = question.name
+        if name == WIDE and question.rdtype == dns.rdatatype.SOA:
+            response.flags |= dns.flags.AA
+            response.answer.append(
+                dns.rrset.from_text(WIDE, 300, "IN", "SOA",
+                                    "ns.wide.test. hostmaster.wide.test. 1 3600 600 86400 300"))
+            return response
+        if name == WIDE and question.rdtype == dns.rdatatype.A:
+            response.flags |= dns.flags.AA
+            response.answer.append(dns.rrset.from_text(WIDE, 120, "IN", "A", "192.0.2.14"))
+            return response
         if name == OTHER and question.rdtype == dns.rdatatype.A:
             response.flags |= dns.flags.AA
             response.answer.append(dns.rrset.from_text(OTHER, 86400, "IN", "A", "192.0.2.9"))
@@ -212,39 +223,48 @@ def query(port, name, rdtype, tcp=False, ednsflags=None):
     return dns.query.udp(message, where, port=port, timeout=3)
 
 
-def dnskeys(port):
-    response = query(port, ORIGIN, dns.rdatatype.DNSKEY, ednsflags=dns.flags.DO)
-    return response.find_rrset(response.answer, ORIGIN, dns.rdataclass.IN, dns.rdatatype.DNSKEY)
+def dnskeys(port, origin=ORIGIN):
+    response = query(port, origin, dns.rdatatype.DNSKEY, ednsflags=dns.flags.DO)
+    return response.find_rrset(response.answer, origin, dns.rdataclass.IN, dns.rdatatype.DNSKEY)
 
 
-def validate(rrset, sigset, keys):
-    dns.dnssec.validate(rrset, sigset, {ORIGIN: keys})
+def validate(rrset, sigset, keys, origin=ORIGIN):
+    dns.dnssec.validate(rrset, sigset, {origin: keys})
 
 
-def assert_rrsig_alg14(response):
+def signature_octets(algorithm):
+    if algorithm == 13:
+        return 64
+    if algorithm == 14:
+        return 96
+    raise AssertionError(algorithm)
+
+
+def assert_rrsigs(response, algorithm):
     found = False
+    width = signature_octets(algorithm)
     for section in (response.answer, response.authority, response.additional):
         for rrset in section:
             if rrset.rdtype != dns.rdatatype.RRSIG:
                 continue
             for rr in rrset:
                 found = True
-                if rr.algorithm != 14 or len(rr.signature) != 96:
+                if rr.algorithm != algorithm or len(rr.signature) != width:
                     raise AssertionError(rr.to_text())
     if not found:
         raise AssertionError("response has no RRSIG")
 
 
-def write_delv_anchor(path: Path, dnskey) -> None:
+def write_delv_anchor(path: Path, origin: dns.name.Name, dnskey) -> None:
     key_b64 = base64.b64encode(dnskey.key).decode("ascii")
     path.write_text("trust-anchors {\n"
-                    f'    example.test. static-key {dnskey.flags} {dnskey.protocol} {dnskey.algorithm} "{key_b64}";\n'
+                    f'    {origin} static-key {dnskey.flags} {dnskey.protocol} {dnskey.algorithm} "{key_b64}";\n'
                     "};\n")
 
 
-def write_unbound_config(path: Path, port: int, dnskey) -> None:
+def write_unbound_config(path: Path, port: int, origin: dns.name.Name, dnskey) -> None:
     key_b64 = base64.b64encode(dnskey.key).decode("ascii")
-    anchor = f"example.test. DNSKEY {dnskey.flags} {dnskey.protocol} {dnskey.algorithm} {key_b64}"
+    anchor = f"{origin} DNSKEY {dnskey.flags} {dnskey.protocol} {dnskey.algorithm} {key_b64}"
     # unbound treats the test. TLD as a built-in empty zone. nodefault
     # lets the stub reach the proxy. localhost queries are off by default.
     path.write_text("server:\n"
@@ -254,18 +274,18 @@ def write_unbound_config(path: Path, port: int, dnskey) -> None:
                     "    local-zone: \"test.\" nodefault\n"
                     f"    trust-anchor: \"{anchor}\"\n"
                     "stub-zone:\n"
-                    "    name: \"example.test.\"\n"
+                    f"    name: \"{origin}\"\n"
                     f"    stub-addr: 127.0.0.1@{port}\n")
 
 
-def assert_delv(port, anchor: Path, qname: str, qtype: str) -> None:
+def assert_delv(port, anchor: Path, qname: str, qtype: str, zone: str, algorithm: int) -> None:
     # +root= names the trust-anchor owner. delv's -a file otherwise
     # loads only the DNS root, and this zone is not the root.
     result = subprocess.run(
         [
             "delv", "@127.0.0.1", "-4", "-a",
             str(anchor), "-p",
-            str(port), "+root=example.test", "+dnssec", "+multiline=0", qname, qtype
+            str(port), f"+root={zone}", "+dnssec", "+multiline=0", qname, qtype
         ],
         check=False,
         capture_output=True,
@@ -275,8 +295,8 @@ def assert_delv(port, anchor: Path, qname: str, qtype: str) -> None:
     text = result.stdout + result.stderr
     if result.returncode != 0 or "fully validated" not in text.lower():
         raise AssertionError(text)
-    if not re.search(rf"RRSIG\s+{qtype}\s+14\s", text, re.IGNORECASE):
-        raise AssertionError("delv did not show an algorithm 14 RRSIG\n" + text)
+    if not re.search(rf"RRSIG\s+{qtype}\s+{algorithm}\s", text, re.IGNORECASE):
+        raise AssertionError(f"delv did not show an algorithm {algorithm} RRSIG\n" + text)
 
 
 def assert_unbound(config: Path, qname: str, qtype: str) -> None:
@@ -292,7 +312,7 @@ def assert_unbound(config: Path, qname: str, qtype: str) -> None:
         raise AssertionError(text)
 
 
-def assert_drill(port, anchor: Path, qname: str, qtype: str) -> None:
+def assert_drill(port, anchor: Path, qname: str, qtype: str, algorithm: int) -> None:
     result = subprocess.run(
         ["drill", "-S", "-k", str(anchor), "-p",
          str(port), qname, qtype, "@127.0.0.1"],
@@ -304,8 +324,8 @@ def assert_drill(port, anchor: Path, qname: str, qtype: str) -> None:
     text = result.stdout + result.stderr
     if result.returncode != 0 or "BOGUS" in text.upper() or "Chase successful" not in text:
         raise AssertionError(text)
-    if not re.search(r"alg:\s*14\b", text):
-        raise AssertionError("drill did not validate algorithm 14\n" + text)
+    if not re.search(rf"alg:\s*{algorithm}\b", text):
+        raise AssertionError(f"drill did not validate algorithm {algorithm}\n" + text)
 
 
 def wait_until(predicate, timeout=15):
@@ -442,11 +462,15 @@ def main():
         unsigned.start()
         assert admin_main(["--db", str(db_path), "proxy", "add", "127.0.0.1", TOKEN]) == 0
         assert admin_main(["--db", str(db_path), "zone", "add", "example.test"]) == 0
+        assert admin_main(["--db", str(db_path), "zone", "add", "wide.test", "--algorithm", "14"]) == 0
         assert admin_main(
             ["--db", str(db_path), "proxy", "upstream", "add", "127.0.0.1", "127.0.0.1",
              str(unsigned.port)]) == 0
         assert admin_main(["--db", str(db_path), "keys", "generate", "example.test"]) == 0
+        assert admin_main(["--db", str(db_path), "keys", "generate", "wide.test"]) == 0
         store = Store(str(db_path))
+        assert store.get_zone("example.test").algorithm == 13
+        assert store.get_zone("wide.test").algorithm == 14
         app = make_application(store, None)
         httpd = make_server("127.0.0.1", 0, app)
         https_port = httpd.server_address[1]
@@ -476,21 +500,37 @@ def main():
             ksks = [rr for rr in keys if rr.flags & 1]
             zsks = [rr for rr in keys if not (rr.flags & 1)]
             assert len(ksks) == 1 and len(zsks) == 1
-            assert ksks[0].algorithm == zsks[0].algorithm == 14
-            assert len(ksks[0].key) == len(zsks[0].key) == 96
+            assert ksks[0].algorithm == zsks[0].algorithm == 13
+            assert len(ksks[0].key) == len(zsks[0].key) == 64
+            assert zsks[0].key != b"\x00" * 64
             response = query(dns_port, WWW, dns.rdatatype.A, ednsflags=dns.flags.DO)
             www = response.find_rrset(response.answer, WWW, dns.rdataclass.IN, dns.rdatatype.A)
             www_sig = response.find_rrset(response.answer, WWW, dns.rdataclass.IN, dns.rdatatype.RRSIG,
                                           dns.rdatatype.A)
             assert www.ttl == 300
-            assert www_sig[0].algorithm == 14
-            assert len(www_sig[0].signature) == 96
+            assert www_sig[0].algorithm == 13
+            assert len(www_sig[0].signature) == 64
             assert www_sig[0].key_tag == dns.dnssec.key_id(zsks[0])
             assert www_sig[0].expiration - www_sig[0].inception == 7200
             validate(www, www_sig, keys)
-            assert_rrsig_alg14(response)
+            assert_rrsigs(response, 13)
             dnskey_response = query(dns_port, ORIGIN, dns.rdatatype.DNSKEY, ednsflags=dns.flags.DO)
-            assert_rrsig_alg14(dnskey_response)
+            assert_rrsigs(dnskey_response, 13)
+            wide_keys = dnskeys(dns_port, WIDE)
+            wide_ksks = [rr for rr in wide_keys if rr.flags & 1]
+            wide_zsks = [rr for rr in wide_keys if not (rr.flags & 1)]
+            assert len(wide_ksks) == 1 and len(wide_zsks) == 1
+            assert wide_ksks[0].algorithm == wide_zsks[0].algorithm == 14
+            assert len(wide_ksks[0].key) == len(wide_zsks[0].key) == 96
+            wide_response = query(dns_port, WIDE, dns.rdatatype.A, ednsflags=dns.flags.DO)
+            wide_a = wide_response.find_rrset(wide_response.answer, WIDE, dns.rdataclass.IN, dns.rdatatype.A)
+            wide_sig = wide_response.find_rrset(wide_response.answer, WIDE, dns.rdataclass.IN, dns.rdatatype.RRSIG,
+                                                dns.rdatatype.A)
+            assert wide_sig[0].algorithm == 14
+            assert len(wide_sig[0].signature) == 96
+            assert wide_sig[0].key_tag == dns.dnssec.key_id(wide_zsks[0])
+            validate(wide_a, wide_sig, wide_keys, WIDE)
+            assert_rrsigs(wide_response, 14)
             apex = query(dns_port, ORIGIN, dns.rdatatype.A, ednsflags=dns.flags.DO)
             apex_a = apex.find_rrset(apex.answer, ORIGIN, dns.rdataclass.IN, dns.rdatatype.A)
             assert apex_a.ttl == 45
@@ -510,7 +550,7 @@ def main():
             nsec_sig = missing.find_rrset(missing.authority, missing_name, dns.rdataclass.IN, dns.rdatatype.RRSIG,
                                           dns.rdatatype.NSEC)
             validate(nsec_set, nsec_sig, keys)
-            assert_rrsig_alg14(missing)
+            assert_rrsigs(missing, 13)
             nodata = query(dns_port, WWW, dns.rdatatype.TXT, ednsflags=dns.flags.DO)
             assert nodata.rcode() == dns.rcode.NOERROR and not nodata.answer
             nodata_nsec = nsec_of(nodata, WWW)
@@ -549,24 +589,33 @@ def main():
             def switched():
                 message = query(dns_port, WWW, dns.rdatatype.A, ednsflags=dns.flags.DO)
                 sig = message.find_rrset(message.answer, WWW, dns.rdataclass.IN, dns.rdatatype.RRSIG, dns.rdatatype.A)
-                return sig[0].key_tag != old_zsk and sig[0].algorithm == 14 and len(sig[0].signature) == 96
+                return sig[0].key_tag != old_zsk and sig[0].algorithm == 13 and len(sig[0].signature) == 64
 
             assert wait_until(switched)
             rolled_keys = dnskeys(dns_port)
             assert len([rr for rr in rolled_keys if not (rr.flags & 1)]) == 2
-            assert all(rr.algorithm == 14 and len(rr.key) == 96 for rr in rolled_keys)
+            assert all(rr.algorithm == 13 and len(rr.key) == 64 for rr in rolled_keys)
             anchor = directory / "anchor.key"
             anchor.write_text(f"{ORIGIN} IN DNSKEY {ksks[0].to_text()}\n")
             delv_anchor = directory / "delv.trust"
-            write_delv_anchor(delv_anchor, ksks[0])
+            write_delv_anchor(delv_anchor, ORIGIN, ksks[0])
             unbound_config = directory / "unbound.conf"
-            write_unbound_config(unbound_config, dns_port, ksks[0])
-            assert_drill(dns_port, anchor, "www.example.test", "A")
-            assert_drill(dns_port, anchor, "no.such.example.test", "A")
-            assert_delv(dns_port, delv_anchor, "www.example.test", "A")
-            assert_delv(dns_port, delv_anchor, "example.test", "DNSKEY")
+            write_unbound_config(unbound_config, dns_port, ORIGIN, ksks[0])
+            assert_drill(dns_port, anchor, "www.example.test", "A", 13)
+            assert_drill(dns_port, anchor, "no.such.example.test", "A", 13)
+            assert_delv(dns_port, delv_anchor, "www.example.test", "A", "example.test", 13)
+            assert_delv(dns_port, delv_anchor, "example.test", "DNSKEY", "example.test", 13)
             assert_unbound(unbound_config, "www.example.test", "A")
             assert_unbound(unbound_config, "example.test", "DNSKEY")
+            wide_anchor = directory / "wide.key"
+            wide_anchor.write_text(f"{WIDE} IN DNSKEY {wide_ksks[0].to_text()}\n")
+            wide_delv = directory / "wide.trust"
+            write_delv_anchor(wide_delv, WIDE, wide_ksks[0])
+            wide_unbound = directory / "wide-unbound.conf"
+            write_unbound_config(wide_unbound, dns_port, WIDE, wide_ksks[0])
+            assert_drill(dns_port, wide_anchor, "wide.test", "A", 14)
+            assert_delv(dns_port, wide_delv, "wide.test", "A", "wide.test", 14)
+            assert_unbound(wide_unbound, "wide.test", "A")
             check_overrides(db_path, dns_port, unsigned)
             print("live test ok")
             print("zsk pre-publish observed:", rolled)

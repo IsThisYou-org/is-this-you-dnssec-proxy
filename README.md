@@ -7,9 +7,10 @@ zone keys, tells each proxy what to sign, and drives rollovers.
 
 This is a simple option. Operators can sign the zones any other way that suits them.
 
-Signing is ECDSA P-384 with SHA-384 (DNSSEC algorithm 14, RFC 6605). A zone's
-KSK and ZSK have to share one algorithm, so the proxy does not offer a choice
-of curve. `ity-admin ds` prints two DS records for each KSK, SHA-256 then
+Each zone is signed with one algorithm, chosen for that zone: ECDSA P-256
+with SHA-256 (DNSSEC algorithm 13, RFC 6605) or ECDSA P-384 with SHA-384
+(algorithm 14). The default is 13. A zone's KSK and ZSK use that same
+algorithm. `ity-admin ds` prints two DS records for each KSK, SHA-256 then
 SHA-384.
 
 Each proxy downloads the zones it serves. That is every serveable zone unless

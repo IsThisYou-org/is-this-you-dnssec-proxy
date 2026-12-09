@@ -39,8 +39,8 @@ tests/test_token: tests/test_token.c src/token.c src/ity.h
 tests/test_priv: tests/test_priv.c src/priv.c src/log.c src/ity.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ tests/test_priv.c src/priv.c src/log.c $(LDLIBS)
 
-tests/test_sign: tests/test_sign.c src/crypto.c src/sign.c src/log.c src/b64.c src/ity.h
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ tests/test_sign.c src/crypto.c src/sign.c src/log.c src/b64.c $(LDLIBS)
+tests/test_sign: tests/test_sign.c src/crypto.c src/sign.c src/log.c src/b64.c src/json.c src/config.c src/denial.c src/ity.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -o $@ tests/test_sign.c src/crypto.c src/sign.c src/log.c src/b64.c src/json.c src/config.c src/denial.c $(LDLIBS)
 
 tests/test_rtt: tests/test_rtt.c src/rtt.c src/rtt.h
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_rtt.c src/rtt.c

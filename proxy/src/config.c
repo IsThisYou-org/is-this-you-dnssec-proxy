@@ -266,7 +266,7 @@ static const ity_json *need(const ity_json *obj, const char *key, ity_jtype type
     return value;
 }
 
-static int load_config(const char *text, size_t length, ity_config **out, char *err, size_t errlen)
+int ity_load_config(const char *text, size_t length, ity_config **out, char *err, size_t errlen)
 {
     ity_json *root = ity_json_parse(text, length, err, errlen);
     ity_config *cfg = NULL;
@@ -416,6 +416,7 @@ static int load_config(const char *text, size_t length, ity_config **out, char *
         dst->dnskeys = ldns_rr_list_new();
         int active_ksk = 0;
         int active_zsk = 0;
+        int zone_algorithm = 0;
         for (size_t ki = 0; ki < nkeys; ki++) {
             const ity_json *key = ity_json_at(keys, ki);
             const ity_json *role = key ? need(key, "role", ITY_JSON_STR, err, errlen) : NULL;
@@ -425,14 +426,22 @@ static int load_config(const char *text, size_t length, ity_config **out, char *
             const ity_json *priv = key ? need(key, "private", ITY_JSON_STR, err, errlen) : NULL;
             const ity_json *pub = key ? need(key, "public", ITY_JSON_STR, err, errlen) : NULL;
             const ity_json *activated = key ? ity_json_object_get(key, "activated") : NULL;
+            const ity_dnssec_alg *alg = NULL;
             uint8_t *priv_raw = NULL;
             uint8_t *pub_raw = NULL;
             size_t priv_len = 0;
             size_t pub_len = 0;
             if (!role || !active || !flags || !algorithm || !priv || !pub)
                 goto fail;
-            if (algorithm->integer != ity_dnssec.number) {
-                snprintf(err, errlen, "zone %s key is not algorithm %u", dst->name, ity_dnssec.number);
+            alg = ity_dnssec_by_number((int)algorithm->integer);
+            if (!alg || algorithm->integer != alg->number) {
+                snprintf(err, errlen, "zone %s key algorithm must be 13 or 14", dst->name);
+                goto fail;
+            }
+            if (zone_algorithm == 0)
+                zone_algorithm = alg->number;
+            else if (zone_algorithm != alg->number) {
+                snprintf(err, errlen, "zone %s mixes key algorithms", dst->name);
                 goto fail;
             }
             int ksk = strcmp(role->string, "ksk") == 0;
@@ -440,8 +449,8 @@ static int load_config(const char *text, size_t length, ity_config **out, char *
                 snprintf(err, errlen, "zone %s has a bad key role", dst->name);
                 goto fail;
             }
-            if (ity_b64_decode(priv->string, &priv_raw, &priv_len) != 0 || priv_len != ity_dnssec.scalar_octets ||
-                ity_b64_decode(pub->string, &pub_raw, &pub_len) != 0 || pub_len != ity_dnssec.scalar_octets * 2) {
+            if (ity_b64_decode(priv->string, &priv_raw, &priv_len) != 0 || priv_len != alg->scalar_octets ||
+                ity_b64_decode(pub->string, &pub_raw, &pub_len) != 0 || pub_len != alg->scalar_octets * 2) {
                 free(priv_raw);
                 free(pub_raw);
                 snprintf(err, errlen, "zone %s key material is the wrong size", dst->name);
@@ -453,7 +462,7 @@ static int load_config(const char *text, size_t length, ity_config **out, char *
             if (activated && activated->type == ITY_JSON_INT && activated->integer > 0)
                 dst->keys[ki].activated = (uint32_t)activated->integer;
             dst->keys[ki].key =
-                ity_key_from_raw(priv_raw, priv_len, pub_raw, pub_len, dst->keys[ki].flags, dst->apex);
+                ity_key_from_raw(alg, priv_raw, priv_len, pub_raw, pub_len, dst->keys[ki].flags, dst->apex);
             explicit_bzero(priv_raw, priv_len);
             free(priv_raw);
             free(pub_raw);
@@ -475,6 +484,7 @@ static int load_config(const char *text, size_t length, ity_config **out, char *
             if (dst->keys[ki].active && !ksk)
                 active_zsk++;
         }
+        dst->algorithm = (uint8_t)zone_algorithm;
         if (active_ksk < 1 || active_zsk < 1) {
             snprintf(err, errlen, "zone %s needs an active KSK and an active ZSK", dst->name);
             goto fail;
@@ -482,6 +492,7 @@ static int load_config(const char *text, size_t length, ity_config **out, char *
     }
     defaults_clear(&defaults);
     ity_json_free(root);
+    atomic_init(&cfg->refs, 1);
     *out = cfg;
     return 0;
 
@@ -533,7 +544,7 @@ int ity_fetch_install(int *http_status)
     ity_config *cfg = NULL;
     char err[256];
     err[0] = '\0';
-    if (load_config(result.body, result.body_length, &cfg, err, sizeof err) != 0) {
+    if (ity_load_config(result.body, result.body_length, &cfg, err, sizeof err) != 0) {
         ity_log(LOG_ERR, "config rejected: %s", err[0] ? err : "parse error");
         explicit_bzero(result.body, result.body_length);
         free(result.body);

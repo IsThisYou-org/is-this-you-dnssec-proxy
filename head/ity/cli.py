@@ -8,7 +8,7 @@ import sys
 import time
 
 from ity.errors import ItyError, TooEarly
-from ity.keys import DNSSEC, decode_public, dnskey_rdata, ds_records, key_tag
+from ity.keys import DEFAULT_ALGORITHM, decode_public, dnskey_rdata, ds_records, key_tag, require_algorithm
 from ity.limits import DEFAULT_DS_TTL, DEFAULT_RRSIG_VALIDITY, DEFAULT_TTL_CAP
 from ity.rrtypes import parse_type_list
 from ity.store import Key, Store
@@ -75,6 +75,7 @@ def _parser() -> argparse.ArgumentParser:
     add_z.add_argument("--rrsig-validity", type=int, default=DEFAULT_RRSIG_VALIDITY)
     add_z.add_argument("--ttl-cap", type=int, default=DEFAULT_TTL_CAP)
     add_z.add_argument("--ds-ttl", type=int, default=DEFAULT_DS_TTL)
+    add_z.add_argument("--algorithm", type=int, default=DEFAULT_ALGORITHM, help="DNSSEC algorithm 13 or 14")
     tune = zone_sub.add_parser("tune")
     tune.add_argument("name")
     tune.add_argument("--rrsig-validity", type=int)
@@ -84,6 +85,7 @@ def _parser() -> argparse.ArgumentParser:
     tune.add_argument("--below-apex-types", help="comma-separated types below the apex, or empty")
     tune.add_argument("--ttl-max", type=int)
     tune.add_argument("--ttl-min", type=int)
+    tune.add_argument("--algorithm", type=int, help="DNSSEC algorithm 13 or 14, before keys exist")
     tune.add_argument("--clear-apex-types", action="store_true")
     tune.add_argument("--clear-below-apex-types", action="store_true")
     tune.add_argument("--clear-ttl-max", action="store_true")
@@ -161,7 +163,7 @@ def _dispatch(args: argparse.Namespace) -> None:
     elif command == "proxy" and action == "upstream":
         _proxy_upstreams(store, args)
     elif command == "zone" and action == "add":
-        name = store.add_zone(args.name, args.rrsig_validity, args.ttl_cap, args.ds_ttl)
+        name = store.add_zone(args.name, args.rrsig_validity, args.ttl_cap, args.ds_ttl, args.algorithm)
         print(f"added zone {name}")
     elif command == "zone" and action == "tune":
         if not _tune_requested(args):
@@ -179,6 +181,7 @@ def _dispatch(args: argparse.Namespace) -> None:
             clear_below_apex_types=args.clear_below_apex_types,
             clear_ttl_max=args.clear_ttl_max,
             clear_ttl_min=args.clear_ttl_min,
+            algorithm=args.algorithm,
         )
         print(f"updated {store.get_zone(args.name).name}")
     elif command == "defaults" and action == "show":
@@ -202,9 +205,10 @@ def _dispatch(args: argparse.Namespace) -> None:
         print(f"removed zone {args.name}")
     elif command == "zone" and action == "list":
         for zone in store.list_zones():
-            print(f"{zone.name} rrsig_validity={zone.rrsig_validity} ttl_cap={zone.ttl_cap} ds_ttl={zone.ds_ttl}")
+            print(f"{zone.name} algorithm={zone.algorithm} rrsig_validity={zone.rrsig_validity} "
+                  f"ttl_cap={zone.ttl_cap} ds_ttl={zone.ds_ttl}")
     elif command == "zone" and action == "show":
-        _print_show(store, args.zone)
+        _print_show(store, args.name)
     elif command == "keys" and action == "generate":
         store.generate_keys(args.zone)
         print(f"generated KSK and ZSK for {store.get_zone(args.zone).name}")
@@ -240,6 +244,7 @@ def _dispatch(args: argparse.Namespace) -> None:
 def _print_show(store: Store, name: str) -> None:
     zone = store.get_zone(name)
     print(f"zone: {zone.name}")
+    print(f"algorithm: {zone.algorithm}")
     print(f"rrsig_validity: {zone.rrsig_validity}")
     print(f"ttl_cap: {zone.ttl_cap}")
     print(f"ds_ttl: {zone.ds_ttl}")
@@ -260,6 +265,7 @@ def _print_keys(store: Store, name: str) -> None:
     if not keys:
         print("  (none)")
         return
+    algorithm = store.get_zone(name).algorithm
     for key in keys:
         active = "yes" if key.active else "no"
         age = max(0, now - key.created)
@@ -268,8 +274,8 @@ def _print_keys(store: Store, name: str) -> None:
         print(f"    activated={_stamp(key.activated)} retired={_stamp(key.retired)} removed={_stamp(key.removed)}")
         if key.role == "ksk":
             print(f"    ds_at_parent={_stamp(key.ds_at_parent)}")
-            public = decode_public(key.public_b64)
-            tag = key_tag(dnskey_rdata(key.flags, public))
+            public = decode_public(key.public_b64, algorithm)
+            tag = key_tag(dnskey_rdata(key.flags, public, algorithm))
             print(f"    keytag={tag}")
 
 
@@ -300,13 +306,14 @@ def _format_ds(store: Store, name: str) -> str:
     if not keys:
         return f"{zone.name} has no published KSK\n"
     ordered = sorted(keys, key=lambda key: (key.created, key.id))
-    digest_list = ", ".join(f"{digest.number} {digest.name}" for digest in DNSSEC.digests)
-    lines = [f"; DNSSEC algorithm {DNSSEC.number}, DS digests {digest_list}"]
+    algorithm = require_algorithm(zone.algorithm)
+    digest_list = ", ".join(f"{digest.number} {digest.name}" for digest in algorithm.digests)
+    lines = [f"; DNSSEC algorithm {algorithm.number}, DS digests {digest_list}"]
     for key in ordered:
         note = _ds_note(key, ordered)
-        public = decode_public(key.public_b64)
-        for record in ds_records(zone.name, key.flags, public):
-            lines.append(f"{zone.name} IN DS {record.key_tag} {DNSSEC.number} "
+        public = decode_public(key.public_b64, algorithm.number)
+        for record in ds_records(zone.name, key.flags, public, algorithm.number):
+            lines.append(f"{zone.name} IN DS {record.key_tag} {algorithm.number} "
                          f"{record.digest_type} {record.digest}{note}")
     status = store.zone_status(name).ksk
     if status.phase == "double-sign":
@@ -409,6 +416,7 @@ def _tune_requested(args: argparse.Namespace) -> bool:
         args.below_apex_types is not None,
         args.ttl_max is not None,
         args.ttl_min is not None,
+        getattr(args, "algorithm", None) is not None,
         args.clear_apex_types,
         args.clear_below_apex_types,
         args.clear_ttl_max,

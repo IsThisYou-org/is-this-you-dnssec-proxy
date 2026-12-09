@@ -11,8 +11,8 @@
 
 #include <ldns/ldns.h>
 
-/* Parameters for the one DNSSEC algorithm this proxy signs with.
- * The value is defined in crypto.c. KSK and ZSK both use it (RFC 4035).
+/* Parameters for one zone-signing algorithm. number is 13 (ECDSA P-256)
+ * or 14 (ECDSA P-384), RFC 6605. A zone's KSK and ZSK share one of these.
  * scalar_octets is the width of the private scalar and of each signature
  * integer. The DNS public key and the signature are both twice that
  * (X||Y and r||s). curve_nid is the OpenSSL named curve.
@@ -24,7 +24,8 @@ typedef struct {
     ldns_signing_algorithm ldns_algorithm;
 } ity_dnssec_alg;
 
-extern const ity_dnssec_alg ity_dnssec;
+/* NULL when number is not 13 or 14. */
+const ity_dnssec_alg *ity_dnssec_by_number(int number);
 
 #define ITY_INCEPTION_SKEW 300u
 #define ITY_UDP_MAX 1232u
@@ -69,6 +70,8 @@ typedef struct {
     int nupstreams;
     ity_key *keys;
     int nkeys;
+    /* 13 or 14. Every key in the zone uses this algorithm. */
+    uint8_t algorithm;
     ldns_rr_list *dnskeys;
 } ity_zone;
 
@@ -103,8 +106,11 @@ void ity_install_signals(void);
 int ity_stopping(void);
 
 int ity_b64_decode(const char *text, uint8_t **out, size_t *out_length);
-ldns_key *ity_key_from_raw(const uint8_t *private_key, size_t private_length, const uint8_t *public_key,
-                           size_t public_length, uint16_t flags, ldns_rdf *apex);
+ldns_key *ity_key_from_raw(const ity_dnssec_alg *alg, const uint8_t *private_key, size_t private_length,
+                           const uint8_t *public_key, size_t public_length, uint16_t flags, ldns_rdf *apex);
+
+/* Parse a config document. On success *out holds one reference. */
+int ity_load_config(const char *text, size_t length, ity_config **out, char *err, size_t errlen);
 
 ldns_rr_list *ity_sign(ity_zone *zone, ldns_rr_list *rrset, int use_ksk);
 
