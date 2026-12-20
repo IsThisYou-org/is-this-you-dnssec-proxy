@@ -56,7 +56,10 @@ info:
     `defaults` is omitted when nothing is set. On a zone, `apex_types`,
     `below_apex_types`, `ttl_max`, and `ttl_min` are omitted when that zone
     does not override them. An empty type array is an explicit empty list,
-    which is different from omitting the field.
+    which is different from omitting the field. `local_copy` is omitted
+    unless this proxy keeps a local copy of the zone. `tsig` is omitted
+    unless a TSIG key is attached for this proxy and zone. When
+    `local_copy` is true, `upstreams` are the primaries for that copy.
 
     `ETag` is `"<generation>"` (decimal, no weak prefix). `generation` starts
     at 0 and increases by one on each store write, including writes that do
@@ -302,6 +305,11 @@ components:
                 upstreams:
                   - address: 192.0.2.53
                     port: 53
+                local_copy: true
+                tsig:
+                  algorithm: hmac-sha256
+                  name: xfer.example.
+                  secret: c2VjcmV0LXZhbHVlLWZvci10ZXN0cw==
     NotModified:
       description: >
         The caller's validator matches. The body is empty. Content-Type,
@@ -451,9 +459,17 @@ components:
           description: >
             The addresses this proxy queries for this zone. This is the
             proxy's per-zone override when one is set, otherwise the proxy's
-            default list. Ordered by address, then port.
+            default list. When local_copy is true, these addresses are the
+            primaries for the local copy. Ordered by address, then port.
           items:
             $ref: "#/components/schemas/Upstream"
+        local_copy:
+          type: boolean
+          description: >
+            True when this proxy keeps a local Knot DNS copy of the zone.
+            Omitted when the resolved value is false.
+        tsig:
+          $ref: "#/components/schemas/Tsig"
         keys:
           type: array
           minItems: 2
@@ -504,6 +520,23 @@ components:
           type: integer
           minimum: 1
           maximum: 65535
+    Tsig:
+      type: object
+      additionalProperties: false
+      required: [name, algorithm, secret]
+      description: >
+        Optional TSIG key for zone transfer and NOTIFY. Omitted when no key
+        is attached for this proxy and zone.
+      properties:
+        name:
+          type: string
+          description: Canonical TSIG key name.
+        algorithm:
+          type: string
+          enum: [hmac-sha256, hmac-sha384, hmac-sha512]
+        secret:
+          type: string
+          description: Standard base64, with padding, of the TSIG secret.
     Key:
       type: object
       additionalProperties: false

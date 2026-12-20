@@ -106,19 +106,27 @@ static int write_full(int fd, const uint8_t *buf, size_t len)
     return 0;
 }
 
+static int answer_query(ity_config *cfg, const uint8_t *query, size_t query_length, const struct sockaddr_storage *peer,
+                        socklen_t peerlen, int udp, uint8_t **out, size_t *out_length)
+{
+    if (ity_packet_opcode(query, query_length) == 4)
+        return ity_notify(cfg, query, query_length, peer, peerlen, udp, out, out_length);
+    return ity_answer(cfg, query, query_length, out, out_length, udp);
+}
+
 static void handle_udp(struct job *job)
 {
     uint8_t *out = NULL;
     size_t outlen = 0;
     ity_config *cfg = ity_config_acquire();
-    if (ity_answer(cfg, job->data, job->len, &out, &outlen, 1) == 0 && out)
+    if (answer_query(cfg, job->data, job->len, &job->peer, job->peerlen, 1, &out, &outlen) == 0 && out)
         sendto(job->fd, out, outlen, 0, (struct sockaddr *)&job->peer, job->peerlen);
     ity_config_release(cfg);
     free(out);
     free(job->data);
 }
 
-static void handle_tcp(int fd)
+static void handle_tcp(int fd, const struct sockaddr_storage *peer, socklen_t peerlen)
 {
     struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -140,7 +148,7 @@ static void handle_tcp(int fd)
             break;
         }
         cfg = ity_config_acquire();
-        if (ity_answer(cfg, query, qlen, &out, &outlen, 0) == 0 && out && outlen <= 65535) {
+        if (answer_query(cfg, query, qlen, peer, peerlen, 0, &out, &outlen) == 0 && out && outlen <= 65535) {
             uint8_t prefix[2] = {(uint8_t)(outlen >> 8), (uint8_t)outlen};
             if (write_full(fd, prefix, 2) != 0 || write_full(fd, out, outlen) != 0) {
                 free(query);
@@ -173,7 +181,7 @@ static void *worker(void *arg)
         g_qcount--;
         pthread_mutex_unlock(&g_qmu);
         if (job.tcp)
-            handle_tcp(job.fd);
+            handle_tcp(job.fd, &job.peer, job.peerlen);
         else
             handle_udp(&job);
     }
@@ -195,6 +203,7 @@ static void *poll_config(void *arg)
         if (rc == -2) {
             ity_log(LOG_ERR, "head end rejected this proxy; not serving until it accepts us");
             ity_config_install(NULL);
+            ity_knot_apply(NULL);
         }
     }
     return NULL;
@@ -332,6 +341,8 @@ int ity_serve(int poll_seconds)
                 memset(&job, 0, sizeof job);
                 job.tcp = 1;
                 job.fd = fd;
+                job.peer = peer;
+                job.peerlen = peerlen;
                 if (enqueue(job) != 0)
                     close(fd);
             } else {

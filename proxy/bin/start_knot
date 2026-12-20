@@ -1,0 +1,57 @@
+#!/bin/sh
+# Start Knot DNS as the run-as user. Ends with exec. On a start-up error,
+# sleep so init does not respawn in a tight loop.
+set -eu
+i=0
+while [ ! -S /dev/log ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 20 ]; then
+        exec sleep 13
+    fi
+    sleep 1
+done
+USER_NAME="${ITY_USER:-ity}"
+mkdir -p /dev/shm/knot /opt/data/knot || exec sleep 13
+chown "$USER_NAME:$USER_NAME" /dev/shm/knot /opt/data/knot || exec sleep 13
+chmod 750 /dev/shm/knot /opt/data/knot || exec sleep 13
+if [ ! -f /dev/shm/knot/knot.conf ]; then
+    cat > /dev/shm/knot/knot.conf <<'EOF'
+server:
+    listen: 127.0.0.1@5353
+    rundir: "/dev/shm/knot"
+    pidfile: "/dev/shm/knot/knot.pid"
+    automatic-acl: off
+    identity: ""
+    version: ""
+    nsid: ""
+
+control:
+    listen: "/dev/shm/knot/knot.sock"
+
+log:
+  - target: syslog
+    any: info
+
+database:
+    storage: "/opt/data/knot"
+
+template:
+  - id: default
+    storage: "/opt/data/knot"
+    journal-content: all
+    zonefile-sync: -1
+    zonefile-load: none
+    dnssec-signing: off
+
+acl:
+  - id: notify-local
+    address: 127.0.0.1
+    action: notify
+  - id: deny-xfr-update
+    action: [transfer, update, notify]
+    deny: on
+EOF
+    chown "$USER_NAME:$USER_NAME" /dev/shm/knot/knot.conf || exec sleep 13
+fi
+# Foreground. The PID file is on tmpfs; init tracks the process.
+exec su-exec "$USER_NAME:$USER_NAME" /usr/sbin/knotd -c /dev/shm/knot/knot.conf

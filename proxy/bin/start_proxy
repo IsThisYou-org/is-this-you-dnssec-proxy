@@ -17,4 +17,12 @@ TOKEN_FILE="${ITY_TOKEN_FILE:-/run/secrets/ity_token}"
 if [ ! -r "$TOKEN_FILE" ]; then
     exec sleep 11
 fi
+i=0
+while [ ! -S /dev/shm/knot/knot.sock ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 20 ]; then
+        exec sleep 11
+    fi
+    sleep 1
+done
 exec /usr/local/bin/ity-proxy

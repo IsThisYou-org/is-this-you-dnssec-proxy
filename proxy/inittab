@@ -1,2 +1,3 @@
 ::respawn:/usr/local/bin/start_syslog
+::respawn:/usr/local/bin/start_knot
 ::respawn:/usr/local/bin/start_proxy

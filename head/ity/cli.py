@@ -67,6 +67,16 @@ def _parser() -> argparse.ArgumentParser:
     clear_pu = proxy_up_sub.add_parser("clear")
     clear_pu.add_argument("ip")
     clear_pu.add_argument("--zone", help="override for this zone")
+    local_copy = proxy_sub.add_parser("local-copy")
+    local_copy.add_argument("ip")
+    local_copy.add_argument("state", nargs="?", choices=("on", "off", "clear"))
+    local_copy.add_argument("--zone", help="override for this zone")
+    local_copy.add_argument("--clear", action="store_true", help="drop the per-zone override")
+    proxy_tsig = proxy_sub.add_parser("tsig")
+    proxy_tsig.add_argument("ip")
+    proxy_tsig.add_argument("name", nargs="?", help="TSIG key name, or clear")
+    proxy_tsig.add_argument("--zone", help="override for this zone")
+    proxy_tsig.add_argument("--clear", action="store_true", help="remove the TSIG key")
 
     zone = sub.add_parser("zone")
     zone_sub = zone.add_subparsers(dest="action", required=True)
@@ -116,6 +126,18 @@ def _parser() -> argparse.ArgumentParser:
     set_d.add_argument("--clear-ttl-max", action="store_true")
     set_d.add_argument("--clear-ttl-min", action="store_true")
 
+    tsig = sub.add_parser("tsig")
+    tsig_sub = tsig.add_subparsers(dest="action", required=True)
+    add_t = tsig_sub.add_parser("add")
+    add_t.add_argument("name")
+    add_t.add_argument("algorithm")
+    add_t.add_argument("secret")
+    rm_t = tsig_sub.add_parser("remove")
+    rm_t.add_argument("name")
+    tsig_sub.add_parser("list")
+    show_t = tsig_sub.add_parser("show")
+    show_t.add_argument("name")
+
     ds = sub.add_parser("ds")
     ds.add_argument("zone")
 
@@ -162,6 +184,27 @@ def _dispatch(args: argparse.Namespace) -> None:
         _proxy_zones(store, args)
     elif command == "proxy" and action == "upstream":
         _proxy_upstreams(store, args)
+    elif command == "proxy" and action == "local-copy":
+        _proxy_local_copy(store, args)
+    elif command == "proxy" and action == "tsig":
+        _proxy_tsig(store, args)
+    elif command == "tsig" and action == "add":
+        name = store.add_tsig_key(args.name, args.algorithm, args.secret)
+        print(f"added tsig {name}")
+    elif command == "tsig" and action == "remove":
+        store.remove_tsig_key(args.name)
+        print(f"removed tsig {args.name}")
+    elif command == "tsig" and action == "list":
+        keys = store.list_tsig_keys()
+        if not keys:
+            print("(none)")
+        for key in keys:
+            print(f"{key.name} algorithm={key.algorithm} secret={key.secret}")
+    elif command == "tsig" and action == "show":
+        key = store.get_tsig_key(args.name)
+        print(f"name: {key.name}")
+        print(f"algorithm: {key.algorithm}")
+        print(f"secret: {key.secret}")
     elif command == "zone" and action == "add":
         name = store.add_zone(args.name, args.rrsig_validity, args.ttl_cap, args.ds_ttl, args.algorithm)
         print(f"added zone {name}")
@@ -362,6 +405,15 @@ def _print_proxy_upstreams(store: Store, ip: str) -> None:
     print(f"{ip} default upstreams: {_format_upstream_list(store.list_proxy_upstreams(ip))}")
     for zone, upstreams in store.list_proxy_zone_upstreams(ip).items():
         print(f"  {zone}: {_format_upstream_list(upstreams)}")
+    proxy = store.proxy_by_ip(ip)
+    local = "on" if proxy is not None and proxy.local_copy else "off"
+    print(f"  local_copy: {local}")
+    tsig = proxy.tsig_name if proxy is not None and proxy.tsig_name else "(none)"
+    print(f"  tsig: {tsig}")
+    for zone, enabled in store.list_proxy_zone_local_copy(ip).items():
+        print(f"  {zone} local_copy: {'on' if enabled else 'off'}")
+    for zone, name in store.list_proxy_zone_tsig(ip).items():
+        print(f"  {zone} tsig: {name}")
     _print_proxy_gaps(store, ip)
 
 
@@ -369,7 +421,65 @@ def _print_proxy_upstream_line(store: Store, ip: str) -> None:
     print(f"  default upstreams: {_format_upstream_list(store.list_proxy_upstreams(ip))}")
     for zone, upstreams in store.list_proxy_zone_upstreams(ip).items():
         print(f"  {zone}: {_format_upstream_list(upstreams)}")
+    proxy = store.proxy_by_ip(ip)
+    local = "on" if proxy is not None and proxy.local_copy else "off"
+    print(f"  local_copy: {local}")
+    tsig = proxy.tsig_name if proxy is not None and proxy.tsig_name else "(none)"
+    print(f"  tsig: {tsig}")
+    for zone, enabled in store.list_proxy_zone_local_copy(ip).items():
+        print(f"  {zone} local_copy: {'on' if enabled else 'off'}")
+    for zone, name in store.list_proxy_zone_tsig(ip).items():
+        print(f"  {zone} tsig: {name}")
     _print_proxy_gaps(store, ip)
+
+
+def _format_copy_bits(local_copy: bool, tsig_name: str | None) -> str:
+    bits = []
+    if local_copy:
+        bits.append("local_copy")
+    if tsig_name:
+        bits.append(f"tsig {tsig_name}")
+    if not bits:
+        return ""
+    return " (" + ", ".join(bits) + ")"
+
+
+def _proxy_local_copy(store: Store, args: argparse.Namespace) -> None:
+    clearing = args.clear or args.state == "clear"
+    if clearing and args.state not in (None, "clear"):
+        raise ItyError("local_copy cannot set and clear together")
+    if clearing:
+        if not args.zone:
+            raise ItyError("local_copy clear needs --zone")
+        store.clear_proxy_zone_local_copy(args.ip, args.zone)
+    elif args.state in ("on", "off"):
+        enabled = args.state == "on"
+        if args.zone:
+            store.set_proxy_zone_local_copy(args.ip, args.zone, enabled)
+        else:
+            store.set_proxy_local_copy(args.ip, enabled)
+    else:
+        raise ItyError("local_copy needs on, off, or clear")
+    _print_proxy_upstreams(store, args.ip)
+
+
+def _proxy_tsig(store: Store, args: argparse.Namespace) -> None:
+    clearing = args.clear or args.name == "clear"
+    if clearing and args.name not in (None, "clear"):
+        raise ItyError("tsig cannot set and clear together")
+    if clearing:
+        if args.zone:
+            store.clear_proxy_zone_tsig(args.ip, args.zone)
+        else:
+            store.clear_proxy_tsig(args.ip)
+    elif args.name:
+        if args.zone:
+            store.set_proxy_zone_tsig(args.ip, args.zone, args.name)
+        else:
+            store.set_proxy_tsig(args.ip, args.name)
+    else:
+        raise ItyError("tsig needs a key name or clear")
+    _print_proxy_upstreams(store, args.ip)
 
 
 def _print_resolution(store: Store, zone: str) -> None:
@@ -378,10 +488,11 @@ def _print_resolution(store: Store, zone: str) -> None:
         return
     print("served:")
     for item in rows:
+        extra = _format_copy_bits(item.local_copy, item.tsig_name)
         if item.upstreams:
-            print(f"  {item.proxy_ip}: {_format_upstream_list(item.upstreams)}")
+            print(f"  {item.proxy_ip}: {_format_upstream_list(item.upstreams)}{extra}")
         else:
-            print(f"  {item.proxy_ip}: no upstreams")
+            print(f"  {item.proxy_ip}: no upstreams{extra}")
 
 
 def _print_proxy_gaps(store: Store, ip: str) -> None:

@@ -34,6 +34,7 @@ from ity.names import canonical_ip, canonical_zone, check_token
 from ity.nginxmap import atomic_write, render_map
 from ity.rollover import KeyView, Step, Timing, ksk_step, require_step, zsk_step
 from ity.rrtypes import format_type_list
+from ity.tsig import canonical_tsig_name, check_tsig_algorithm, check_tsig_secret
 
 _ZONE_COLUMNS = (
     "name, rrsig_validity, ttl_cap, ds_ttl, created, apex_types, below_apex_types, ttl_max, ttl_min, algorithm")
@@ -49,11 +50,20 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS tsig_keys (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    algorithm TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    created INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS proxies (
     id INTEGER PRIMARY KEY,
     ip TEXT NOT NULL UNIQUE,
     token TEXT NOT NULL,
-    created INTEGER NOT NULL
+    created INTEGER NOT NULL,
+    local_copy INTEGER NOT NULL DEFAULT 0 CHECK (local_copy IN (0, 1)),
+    tsig_key_id INTEGER REFERENCES tsig_keys(id)
 );
 CREATE TABLE IF NOT EXISTS zones (
     id INTEGER PRIMARY KEY,
@@ -88,6 +98,18 @@ CREATE TABLE IF NOT EXISTS proxy_zone_upstreams (
     port INTEGER NOT NULL,
     UNIQUE (proxy_id, zone_id, address, port)
 );
+CREATE TABLE IF NOT EXISTS proxy_zone_local_copy (
+    proxy_id INTEGER NOT NULL REFERENCES proxies(id) ON DELETE CASCADE,
+    zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
+    local_copy INTEGER NOT NULL CHECK (local_copy IN (0, 1)),
+    PRIMARY KEY (proxy_id, zone_id)
+);
+CREATE TABLE IF NOT EXISTS proxy_zone_tsig (
+    proxy_id INTEGER NOT NULL REFERENCES proxies(id) ON DELETE CASCADE,
+    zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
+    tsig_key_id INTEGER NOT NULL REFERENCES tsig_keys(id),
+    PRIMARY KEY (proxy_id, zone_id)
+);
 CREATE TABLE IF NOT EXISTS keys (
     id INTEGER PRIMARY KEY,
     zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
@@ -109,6 +131,16 @@ CREATE TABLE IF NOT EXISTS keys (
 class Proxy:
     ip: str
     token: str
+    created: int
+    local_copy: bool = False
+    tsig_name: str | None = None
+
+
+@dataclass(frozen=True)
+class TsigKey:
+    name: str
+    algorithm: str
+    secret: str
     created: int
 
 
@@ -139,6 +171,8 @@ class ZoneResolution:
     proxy_ip: str
     upstreams: tuple[Upstream, ...]
     serveable: bool
+    local_copy: bool = False
+    tsig_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -212,16 +246,25 @@ class Store:
 
     def list_proxies(self) -> list[Proxy]:
         with self._tx(False) as conn:
-            rows = conn.execute("SELECT ip, token, created FROM proxies ORDER BY ip").fetchall()
-        return [Proxy(ip=row["ip"], token=row["token"], created=row["created"]) for row in rows]
+            rows = conn.execute(
+                "SELECT proxies.ip AS ip, proxies.token AS token, proxies.created AS created, "
+                "proxies.local_copy AS local_copy, tsig_keys.name AS tsig_name "
+                "FROM proxies LEFT JOIN tsig_keys ON tsig_keys.id = proxies.tsig_key_id ORDER BY proxies.ip").fetchall(
+                )
+        return [_proxy(row) for row in rows]
 
     def proxy_by_ip(self, ip: str) -> Proxy | None:
         canonical = canonical_ip(ip)
         with self._tx(False) as conn:
-            row = conn.execute("SELECT ip, token, created FROM proxies WHERE ip = ?", (canonical, )).fetchone()
+            row = conn.execute(
+                "SELECT proxies.ip AS ip, proxies.token AS token, proxies.created AS created, "
+                "proxies.local_copy AS local_copy, tsig_keys.name AS tsig_name "
+                "FROM proxies LEFT JOIN tsig_keys ON tsig_keys.id = proxies.tsig_key_id WHERE proxies.ip = ?",
+                (canonical, ),
+            ).fetchone()
         if row is None:
             return None
-        return Proxy(ip=row["ip"], token=row["token"], created=row["created"])
+        return _proxy(row)
 
     def add_zone(
         self,
@@ -453,7 +496,13 @@ class Store:
                     continue
                 rows = self._resolve_upstream_rows(conn, proxy["id"], zone["id"])
                 found.append(
-                    ZoneResolution(proxy_ip=proxy["ip"], upstreams=tuple(_upstream_list(rows)), serveable=serveable))
+                    ZoneResolution(
+                        proxy_ip=proxy["ip"],
+                        upstreams=tuple(_upstream_list(rows)),
+                        serveable=serveable,
+                        local_copy=self._resolve_local_copy(conn, proxy["id"], zone["id"]),
+                        tsig_name=self._resolve_tsig_name(conn, proxy["id"], zone["id"]),
+                    ))
         return found
 
     def generate_keys(self, name: str) -> None:
@@ -591,6 +640,178 @@ class Store:
                 conn.execute("INSERT INTO proxy_zones (proxy_id, zone_id) VALUES (?, ?)", (proxy["id"], zone["id"]))
             self._bump(conn)
 
+    def add_tsig_key(self, name: str, algorithm: str, secret: str) -> str:
+        key_name = canonical_tsig_name(name)
+        algo = check_tsig_algorithm(algorithm)
+        material = check_tsig_secret(secret)
+        with self._tx(True) as conn:
+            try:
+                conn.execute(
+                    "INSERT INTO tsig_keys (name, algorithm, secret, created) VALUES (?, ?, ?, ?)",
+                    (key_name, algo, material, self._now()),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ItyError(f"tsig name {key_name} already exists") from exc
+            self._bump(conn)
+        return key_name
+
+    def remove_tsig_key(self, name: str) -> None:
+        key_name = canonical_tsig_name(name)
+        with self._tx(True) as conn:
+            row = conn.execute("SELECT id FROM tsig_keys WHERE name = ?", (key_name, )).fetchone()
+            if row is None:
+                raise ItyError(f"tsig name {key_name} does not exist")
+            used = conn.execute("SELECT ip FROM proxies WHERE tsig_key_id = ?", (row["id"], )).fetchone()
+            if used is not None:
+                raise ItyError(f"tsig name {key_name} is still attached to proxy {used['ip']}")
+            used_zone = conn.execute(
+                "SELECT proxies.ip AS ip, zones.name AS zone FROM proxy_zone_tsig "
+                "JOIN proxies ON proxies.id = proxy_zone_tsig.proxy_id "
+                "JOIN zones ON zones.id = proxy_zone_tsig.zone_id "
+                "WHERE proxy_zone_tsig.tsig_key_id = ?",
+                (row["id"], ),
+            ).fetchone()
+            if used_zone is not None:
+                raise ItyError(
+                    f"tsig name {key_name} is still attached to {used_zone['zone']} on proxy {used_zone['ip']}")
+            conn.execute("DELETE FROM tsig_keys WHERE id = ?", (row["id"], ))
+            self._bump(conn)
+
+    def list_tsig_keys(self) -> list[TsigKey]:
+        with self._tx(False) as conn:
+            rows = conn.execute("SELECT name, algorithm, secret, created FROM tsig_keys ORDER BY name").fetchall()
+        return [
+            TsigKey(name=row["name"], algorithm=row["algorithm"], secret=row["secret"], created=row["created"])
+            for row in rows
+        ]
+
+    def get_tsig_key(self, name: str) -> TsigKey:
+        key_name = canonical_tsig_name(name)
+        with self._tx(False) as conn:
+            row = conn.execute(
+                "SELECT name, algorithm, secret, created FROM tsig_keys WHERE name = ?",
+                (key_name, ),
+            ).fetchone()
+        if row is None:
+            raise ItyError(f"tsig name {key_name} does not exist")
+        return TsigKey(name=row["name"], algorithm=row["algorithm"], secret=row["secret"], created=row["created"])
+
+    def set_proxy_local_copy(self, ip: str, enabled: bool) -> None:
+        canonical = canonical_ip(ip)
+        flag = _flag(enabled, "local_copy")
+        with self._tx(True) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            conn.execute("UPDATE proxies SET local_copy = ? WHERE id = ?", (flag, proxy_id))
+            self._bump(conn)
+
+    def set_proxy_zone_local_copy(self, ip: str, zone: str, enabled: bool) -> None:
+        canonical = canonical_ip(ip)
+        zone_name = canonical_zone(zone)
+        flag = _flag(enabled, "local_copy")
+        with self._tx(True) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            zone_id = self._zone_id(conn, zone_name)
+            conn.execute(
+                "INSERT INTO proxy_zone_local_copy (proxy_id, zone_id, local_copy) VALUES (?, ?, ?) "
+                "ON CONFLICT(proxy_id, zone_id) DO UPDATE SET local_copy = excluded.local_copy",
+                (proxy_id, zone_id, flag),
+            )
+            self._bump(conn)
+
+    def clear_proxy_zone_local_copy(self, ip: str, zone: str) -> None:
+        canonical = canonical_ip(ip)
+        zone_name = canonical_zone(zone)
+        with self._tx(True) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            zone_id = self._zone_id(conn, zone_name)
+            cursor = conn.execute(
+                "DELETE FROM proxy_zone_local_copy WHERE proxy_id = ? AND zone_id = ?",
+                (proxy_id, zone_id),
+            )
+            if cursor.rowcount == 0:
+                raise ItyError(f"local_copy has no override for {zone_name} on proxy {canonical}")
+            self._bump(conn)
+
+    def proxy_local_copy(self, ip: str) -> bool:
+        canonical = canonical_ip(ip)
+        with self._tx(False) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            row = conn.execute("SELECT local_copy FROM proxies WHERE id = ?", (proxy_id, )).fetchone()
+        return bool(row["local_copy"])
+
+    def list_proxy_zone_local_copy(self, ip: str) -> dict[str, bool]:
+        canonical = canonical_ip(ip)
+        with self._tx(False) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            rows = conn.execute(
+                "SELECT zones.name AS name, proxy_zone_local_copy.local_copy AS local_copy "
+                "FROM proxy_zone_local_copy JOIN zones ON zones.id = proxy_zone_local_copy.zone_id "
+                "WHERE proxy_zone_local_copy.proxy_id = ? ORDER BY zones.name",
+                (proxy_id, ),
+            ).fetchall()
+        return {row["name"]: bool(row["local_copy"]) for row in rows}
+
+    def set_proxy_tsig(self, ip: str, name: str) -> None:
+        canonical = canonical_ip(ip)
+        key_name = canonical_tsig_name(name)
+        with self._tx(True) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            key_id = self._tsig_id(conn, key_name)
+            conn.execute("UPDATE proxies SET tsig_key_id = ? WHERE id = ?", (key_id, proxy_id))
+            self._bump(conn)
+
+    def clear_proxy_tsig(self, ip: str) -> None:
+        canonical = canonical_ip(ip)
+        with self._tx(True) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            row = conn.execute("SELECT tsig_key_id FROM proxies WHERE id = ?", (proxy_id, )).fetchone()
+            if row["tsig_key_id"] is None:
+                raise ItyError(f"tsig is not set on proxy {canonical}")
+            conn.execute("UPDATE proxies SET tsig_key_id = NULL WHERE id = ?", (proxy_id, ))
+            self._bump(conn)
+
+    def set_proxy_zone_tsig(self, ip: str, zone: str, name: str) -> None:
+        canonical = canonical_ip(ip)
+        zone_name = canonical_zone(zone)
+        key_name = canonical_tsig_name(name)
+        with self._tx(True) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            zone_id = self._zone_id(conn, zone_name)
+            key_id = self._tsig_id(conn, key_name)
+            conn.execute(
+                "INSERT INTO proxy_zone_tsig (proxy_id, zone_id, tsig_key_id) VALUES (?, ?, ?) "
+                "ON CONFLICT(proxy_id, zone_id) DO UPDATE SET tsig_key_id = excluded.tsig_key_id",
+                (proxy_id, zone_id, key_id),
+            )
+            self._bump(conn)
+
+    def clear_proxy_zone_tsig(self, ip: str, zone: str) -> None:
+        canonical = canonical_ip(ip)
+        zone_name = canonical_zone(zone)
+        with self._tx(True) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            zone_id = self._zone_id(conn, zone_name)
+            cursor = conn.execute(
+                "DELETE FROM proxy_zone_tsig WHERE proxy_id = ? AND zone_id = ?",
+                (proxy_id, zone_id),
+            )
+            if cursor.rowcount == 0:
+                raise ItyError(f"tsig has no override for {zone_name} on proxy {canonical}")
+            self._bump(conn)
+
+    def list_proxy_zone_tsig(self, ip: str) -> dict[str, str]:
+        canonical = canonical_ip(ip)
+        with self._tx(False) as conn:
+            proxy_id = self._proxy_id(conn, canonical)
+            rows = conn.execute(
+                "SELECT zones.name AS name, tsig_keys.name AS tsig_name FROM proxy_zone_tsig "
+                "JOIN zones ON zones.id = proxy_zone_tsig.zone_id "
+                "JOIN tsig_keys ON tsig_keys.id = proxy_zone_tsig.tsig_key_id "
+                "WHERE proxy_zone_tsig.proxy_id = ? ORDER BY zones.name",
+                (proxy_id, ),
+            ).fetchall()
+        return {row["name"]: row["tsig_name"] for row in rows}
+
     def write_nginx_map(self) -> None:
         """Write the nginx include once. Proxy changes apply on the next start."""
         if not self.nginx_map_path:
@@ -698,6 +919,51 @@ class Store:
         has_zsk = any(key.role == "zsk" and key.active for key in published)
         return has_ksk and has_zsk
 
+    def _resolve_local_copy(self, conn: sqlite3.Connection, proxy_id: int, zone_id: int) -> bool:
+        override = conn.execute(
+            "SELECT local_copy FROM proxy_zone_local_copy WHERE proxy_id = ? AND zone_id = ?",
+            (proxy_id, zone_id),
+        ).fetchone()
+        if override is not None:
+            return bool(override["local_copy"])
+        row = conn.execute("SELECT local_copy FROM proxies WHERE id = ?", (proxy_id, )).fetchone()
+        return bool(row["local_copy"]) if row is not None else False
+
+    def _resolve_tsig(self, conn: sqlite3.Connection, proxy_id: int, zone_id: int) -> TsigKey | None:
+        override = conn.execute(
+            "SELECT tsig_keys.name AS name, tsig_keys.algorithm AS algorithm, tsig_keys.secret AS secret, "
+            "tsig_keys.created AS created FROM proxy_zone_tsig "
+            "JOIN tsig_keys ON tsig_keys.id = proxy_zone_tsig.tsig_key_id "
+            "WHERE proxy_zone_tsig.proxy_id = ? AND proxy_zone_tsig.zone_id = ?",
+            (proxy_id, zone_id),
+        ).fetchone()
+        if override is not None:
+            return TsigKey(
+                name=override["name"],
+                algorithm=override["algorithm"],
+                secret=override["secret"],
+                created=override["created"],
+            )
+        row = conn.execute(
+            "SELECT tsig_keys.name AS name, tsig_keys.algorithm AS algorithm, tsig_keys.secret AS secret, "
+            "tsig_keys.created AS created FROM proxies "
+            "JOIN tsig_keys ON tsig_keys.id = proxies.tsig_key_id WHERE proxies.id = ?",
+            (proxy_id, ),
+        ).fetchone()
+        if row is None:
+            return None
+        return TsigKey(name=row["name"], algorithm=row["algorithm"], secret=row["secret"], created=row["created"])
+
+    def _resolve_tsig_name(self, conn: sqlite3.Connection, proxy_id: int, zone_id: int) -> str | None:
+        key = self._resolve_tsig(conn, proxy_id, zone_id)
+        return None if key is None else key.name
+
+    def _tsig_id(self, conn: sqlite3.Connection, name: str) -> int:
+        row = conn.execute("SELECT id FROM tsig_keys WHERE name = ?", (name, )).fetchone()
+        if row is None:
+            raise ItyError(f"tsig name {name} does not exist")
+        return row["id"]
+
     def _resolve_upstream_rows(self, conn: sqlite3.Connection, proxy_id: int, zone_id: int):
         """Per-zone override when one is set, otherwise the proxy's default list."""
         specific = conn.execute(
@@ -768,6 +1034,15 @@ class Store:
                 } for item in upstreams],
                 "keys": [_key_json(key, algorithm) for key in published],
             }
+            if self._resolve_local_copy(conn, proxy_id, row["id"]):
+                document["local_copy"] = True
+            tsig = self._resolve_tsig(conn, proxy_id, row["id"])
+            if tsig is not None:
+                document["tsig"] = {
+                    "name": tsig.name,
+                    "algorithm": tsig.algorithm,
+                    "secret": tsig.secret,
+                }
             _put_optional(document, row)
             zones.append(document)
         return zones
@@ -848,26 +1123,31 @@ class Store:
             conn.executescript(_SCHEMA)
             found = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
             if found is None:
-                self._set_meta(conn, "schema", "5")
+                self._set_meta(conn, "schema", "6")
                 self._set_meta(conn, "generation", "0")
                 self._set_meta(conn, "updated", "0")
-            elif found["value"] == "1":
-                conn.execute("ALTER TABLE zones ADD COLUMN apex_types TEXT")
-                conn.execute("ALTER TABLE zones ADD COLUMN below_apex_types TEXT")
-                conn.execute("ALTER TABLE zones ADD COLUMN ttl_max INTEGER")
-                conn.execute("ALTER TABLE zones ADD COLUMN ttl_min INTEGER")
-                conn.execute("DROP TABLE IF EXISTS upstreams")
-                _migrate_algorithm(conn)
-                self._set_meta(conn, "schema", "5")
-            elif found["value"] in ("2", "3"):
-                conn.execute("DROP TABLE IF EXISTS upstreams")
-                _migrate_algorithm(conn)
-                self._set_meta(conn, "schema", "5")
-            elif found["value"] == "4":
-                _migrate_algorithm(conn)
-                self._set_meta(conn, "schema", "5")
-            elif found["value"] != "5":
-                raise ItyError(f"unsupported database schema {found['value']}")
+            else:
+                version = found["value"]
+                if version == "1":
+                    conn.execute("ALTER TABLE zones ADD COLUMN apex_types TEXT")
+                    conn.execute("ALTER TABLE zones ADD COLUMN below_apex_types TEXT")
+                    conn.execute("ALTER TABLE zones ADD COLUMN ttl_max INTEGER")
+                    conn.execute("ALTER TABLE zones ADD COLUMN ttl_min INTEGER")
+                    conn.execute("DROP TABLE IF EXISTS upstreams")
+                    _migrate_algorithm(conn)
+                    version = "5"
+                elif version in ("2", "3"):
+                    conn.execute("DROP TABLE IF EXISTS upstreams")
+                    _migrate_algorithm(conn)
+                    version = "5"
+                elif version == "4":
+                    _migrate_algorithm(conn)
+                    version = "5"
+                if version == "5":
+                    _migrate_local_copy(conn)
+                    self._set_meta(conn, "schema", "6")
+                elif version != "6":
+                    raise ItyError(f"unsupported database schema {found['value']}")
         finally:
             conn.close()
 
@@ -933,6 +1213,57 @@ def _migrate_algorithm(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE zones ADD COLUMN algorithm INTEGER NOT NULL DEFAULT 13 "
                  "CHECK (algorithm IN (13, 14))")
     conn.execute("UPDATE zones SET algorithm = 14 WHERE id IN (SELECT DISTINCT zone_id FROM keys)")
+
+
+def _migrate_local_copy(conn: sqlite3.Connection) -> None:
+    """Add local_copy, TSIG keys, and per-zone overrides. Existing rows stay off."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS tsig_keys (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE,
+            algorithm TEXT NOT NULL,
+            secret TEXT NOT NULL,
+            created INTEGER NOT NULL
+        )
+        """)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(proxies)").fetchall()}
+    if "local_copy" not in columns:
+        conn.execute("ALTER TABLE proxies ADD COLUMN local_copy INTEGER NOT NULL DEFAULT 0 "
+                     "CHECK (local_copy IN (0, 1))")
+    if "tsig_key_id" not in columns:
+        conn.execute("ALTER TABLE proxies ADD COLUMN tsig_key_id INTEGER REFERENCES tsig_keys(id)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS proxy_zone_local_copy (
+            proxy_id INTEGER NOT NULL REFERENCES proxies(id) ON DELETE CASCADE,
+            zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
+            local_copy INTEGER NOT NULL CHECK (local_copy IN (0, 1)),
+            PRIMARY KEY (proxy_id, zone_id)
+        )
+        """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS proxy_zone_tsig (
+            proxy_id INTEGER NOT NULL REFERENCES proxies(id) ON DELETE CASCADE,
+            zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
+            tsig_key_id INTEGER NOT NULL REFERENCES tsig_keys(id),
+            PRIMARY KEY (proxy_id, zone_id)
+        )
+        """)
+
+
+def _proxy(row: sqlite3.Row) -> Proxy:
+    return Proxy(
+        ip=row["ip"],
+        token=row["token"],
+        created=row["created"],
+        local_copy=bool(row["local_copy"]),
+        tsig_name=row["tsig_name"],
+    )
+
+
+def _flag(value: bool, field: str) -> int:
+    if not isinstance(value, bool):
+        raise ItyError(f"{field} must be on or off")
+    return 1 if value else 0
 
 
 def _zone(row: sqlite3.Row) -> Zone:

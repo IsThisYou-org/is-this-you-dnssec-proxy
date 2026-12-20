@@ -59,13 +59,32 @@ rejected token stops serving until the head end accepts it again.
 
 Other environment variables, all optional: `ITY_CA_FILE` (default system CA
 bundle), `ITY_LISTEN_ADDR`, `ITY_LISTEN_PORT` (default 53). RRSIG lifetime,
-TTL cap, upstreams, and keys come from the head end, not from the environment.
+TTL cap, upstreams, local copies, TSIG keys, and signing keys come from the
+head end, not from the environment. Knot DNS runs in the same container and
+is not configured separately.
 
 ## Upstreams
 
 The head end sends, on each zone, the unsigned servers this proxy queries
 for that zone. The list has one to eight addresses. The proxy queries those
 servers and does not keep an upstream list of its own.
+
+When a zone has `local_copy` true, Knot DNS inside the container keeps a
+secondary copy of that zone. Knot listens only on `127.0.0.1` port 5353.
+The proxy queries that address, and the health checks and signing path use
+it the same way they use any other upstream. The zone's `upstreams` are
+the primaries Knot transfers from. Zone files and journals live under
+`/opt/data/knot`. Knot's configuration, control socket, and runtime files
+live under `/dev/shm/knot`. Knot logs to syslog. The proxy writes
+`knot.conf` from the downloaded config and asks Knot to reload whenever
+that config changes. A zone with `local_copy` false is left out of Knot.
+
+NOTIFY on UDP or TCP port 53 is accepted only for a zone that has
+`local_copy` true, and only when the sender's IP address is one of that
+zone's upstreams. The proxy forwards the original packet to Knot, including
+any TSIG signature, and relays Knot's reply. Any other NOTIFY is answered
+REFUSED. When the zone has a `tsig` object, Knot uses that key for the
+transfer and requires it on the forwarded NOTIFY.
 
 The proxy keeps a smoothed round-trip time for each server. A query is sent
 to one server chosen at random from those whose smoothed time is close to

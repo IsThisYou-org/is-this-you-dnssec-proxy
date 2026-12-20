@@ -2,6 +2,7 @@
 
 #include "b64.h"
 
+#include <arpa/inet.h>
 #include <openssl/bn.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
@@ -462,6 +463,74 @@ static int expect_reject(const char *json, const char *snippet)
     return 0;
 }
 
+static int check_local_copy_fields(void)
+{
+    const ity_dnssec_alg *p256 = ity_dnssec_by_number(13);
+    char json[8192];
+    char err[256];
+    ity_config *cfg = NULL;
+    struct sockaddr_in *in;
+    if (document_for(p256, "example.test.", json, sizeof json) != 0)
+        return fail("could not build a default local_copy document");
+    if (ity_load_config(json, strlen(json), &cfg, err, sizeof err) != 0)
+        return fail("default local_copy document was rejected");
+    if (cfg->zones[0].local_copy || cfg->zones[0].nupstreams != 1 || cfg->zones[0].tsig.name) {
+        ity_config_release(cfg);
+        return fail("omitted local_copy was not left off");
+    }
+    ity_config_release(cfg);
+
+    if (snprintf(json, sizeof json,
+                 "{\"generation\":1,\"zones\":[{\"name\":\"example.test.\",\"rrsig_validity\":7200,"
+                 "\"ttl_cap\":300,\"local_copy\":true,\"tsig\":{\"name\":\"xfer.test.\","
+                 "\"algorithm\":\"hmac-sha256\",\"secret\":\"c2VjcmV0LXZhbHVlLWZvci10ZXN0cw==\"},"
+                 "\"upstreams\":[{\"address\":\"192.0.2.1\",\"port\":53}],\"keys\":[") < 0)
+        return fail("could not start a local_copy document");
+    if (append_key(json, sizeof json, "ksk", 257, p256) != 0 || append_key(json, sizeof json, "zsk", 256, p256) != 0)
+        return fail("could not add keys to a local_copy document");
+    if (snprintf(json + strlen(json), sizeof json - strlen(json), "]}]}") < 0)
+        return fail("could not finish a local_copy document");
+    err[0] = '\0';
+    if (ity_load_config(json, strlen(json), &cfg, err, sizeof err) != 0) {
+        fprintf(stderr, "local_copy config rejected: %s\n", err);
+        return 1;
+    }
+    in = (struct sockaddr_in *)&cfg->zones[0].upstream[0].addr;
+    if (!cfg->zones[0].local_copy || cfg->zones[0].nupstreams != 1 || cfg->zones[0].nnotify != 1 ||
+        !cfg->zones[0].tsig.name || strcmp(cfg->zones[0].tsig.algorithm, "hmac-sha256") != 0 ||
+        in->sin_family != AF_INET || ntohs(in->sin_port) != 5353) {
+        ity_config_release(cfg);
+        return fail("local_copy zone did not switch to the local Knot address");
+    }
+    ity_config_release(cfg);
+
+    if (snprintf(json, sizeof json,
+                 "{\"generation\":1,\"zones\":[{\"name\":\"example.test.\",\"rrsig_validity\":7200,"
+                 "\"ttl_cap\":300,\"local_copy\":\"yes\","
+                 "\"upstreams\":[{\"address\":\"192.0.2.1\",\"port\":53}],\"keys\":[") < 0)
+        return fail("could not start a bad local_copy document");
+    if (append_key(json, sizeof json, "ksk", 257, p256) != 0 || append_key(json, sizeof json, "zsk", 256, p256) != 0)
+        return fail("could not add keys to a bad local_copy document");
+    if (snprintf(json + strlen(json), sizeof json - strlen(json), "]}]}") < 0)
+        return fail("could not finish a bad local_copy document");
+    if (expect_reject(json, "local_copy is not a boolean") != 0)
+        return 1;
+
+    if (snprintf(json, sizeof json,
+                 "{\"generation\":1,\"zones\":[{\"name\":\"example.test.\",\"rrsig_validity\":7200,"
+                 "\"ttl_cap\":300,\"tsig\":{\"name\":\"xfer.test.\",\"algorithm\":\"hmac-md5\","
+                 "\"secret\":\"c2VjcmV0LXZhbHVlLWZvci10ZXN0cw==\"},"
+                 "\"upstreams\":[{\"address\":\"192.0.2.1\",\"port\":53}],\"keys\":[") < 0)
+        return fail("could not start a bad tsig document");
+    if (append_key(json, sizeof json, "ksk", 257, p256) != 0 || append_key(json, sizeof json, "zsk", 256, p256) != 0)
+        return fail("could not add keys to a bad tsig document");
+    if (snprintf(json + strlen(json), sizeof json - strlen(json), "]}]}") < 0)
+        return fail("could not finish a bad tsig document");
+    if (expect_reject(json, "tsig.algorithm") != 0)
+        return 1;
+    return 0;
+}
+
 static int check_rejections(void)
 {
     const ity_dnssec_alg *p256 = ity_dnssec_by_number(13);
@@ -536,6 +605,8 @@ int main(void)
     if (check_two_zones() != 0)
         return 1;
     if (check_rejections() != 0)
+        return 1;
+    if (check_local_copy_fields() != 0)
         return 1;
     return 0;
 }
