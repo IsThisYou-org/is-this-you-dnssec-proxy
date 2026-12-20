@@ -49,8 +49,8 @@ The run-as account defaults to `ity`. Override it with `ITY_USER` or
 `--user NAME`.
 
 `build.txt` is the image version (`/usr/local/etc/build.txt`). It is not
-committed. The binary is static, built in the image from pinned OpenSSL
-3.5.10 and ldns 1.8.4 sources.
+committed. The binary is static, built in the image against Alpine's
+OpenSSL libraries and ldns 1.8.4 from source.
 
 The DNS sockets are bound before the privilege drop. Answers start only after
 the first config download succeeds. After that the proxy polls with `ETag`

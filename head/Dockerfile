@@ -1,4 +1,4 @@
-FROM alpine:3.24.4
+FROM alpine:3.24
 
 RUN if ! grep -q '/community$' /etc/apk/repositories; then \
         echo "https://dl-cdn.alpinelinux.org/alpine/v3.24/community" >> /etc/apk/repositories; \
