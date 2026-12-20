@@ -195,7 +195,7 @@ def knotc_in(container, *args):
 
 
 def run_case(tsig: bool) -> None:
-    with tempfile.TemporaryDirectory(prefix="ity-copy-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="ity-copy-", ignore_cleanup_errors=True) as tmp:
         directory = Path(tmp)
         token_path = directory / "ity_token"
         token_path.write_text(TOKEN + "\n")
@@ -204,7 +204,7 @@ def run_case(tsig: bool) -> None:
         db_path = directory / "ity.sqlite"
         primary = Primary(directory, tsig)
         primary.start()
-        proxy_port = 53
+        proxy_port = free_port()
         container = f"ity-copy-{os.getpid()}-{'tsig' if tsig else 'ip'}"
         data_dir = directory / "proxy-data"
         data_dir.mkdir()
@@ -239,7 +239,8 @@ def run_case(tsig: bool) -> None:
                 "--mount", f"type=bind,src={token_path},dst=/run/secrets/ity_token,readonly", "--mount",
                 f"type=bind,src={ca_path},dst=/run/ity-ca.pem,readonly", "-e",
                 f"ITY_CONFIG_URL=https://127.0.0.1:{https_port}/v1/config", "-e", "ITY_CA_FILE=/run/ity-ca.pem", "-e",
-                "ITY_POLL_SECONDS=1", "-e", "SYSLOG_STDOUT=Y", IMAGE
+                "ITY_POLL_SECONDS=1", "-e", "ITY_LISTEN_ADDR=127.0.0.1", "-e", f"ITY_LISTEN_PORT={proxy_port}", "-e",
+                "SYSLOG_STDOUT=Y", IMAGE
             ]
             started = subprocess.run(run, check=False, capture_output=True, text=True)
             if started.returncode != 0:
@@ -277,6 +278,8 @@ def run_case(tsig: bool) -> None:
             assert refused.rcode() == dns.rcode.REFUSED
             refused_tcp = send_notify(proxy_port, "127.0.0.2", tsig, tcp=True)
             assert refused_tcp.rcode() == dns.rcode.REFUSED
+            notify_tcp = send_notify(proxy_port, "127.0.0.1", tsig, tcp=True)
+            assert notify_tcp.rcode() == dns.rcode.NOERROR
 
             assert admin_main(["--db", str(db_path), "proxy", "local-copy", "127.0.0.1", "off"]) == 0
 
@@ -289,6 +292,10 @@ def run_case(tsig: bool) -> None:
             httpd.shutdown()
         finally:
             subprocess.run(docker_bin() + ["rm", "-f", container], check=False, capture_output=True)
+            subprocess.run(["sudo", "chown", "-R", f"{os.getuid()}:{os.getgid()}",
+                            str(data_dir)],
+                           check=False,
+                           capture_output=True)
             primary.stop()
 
 
