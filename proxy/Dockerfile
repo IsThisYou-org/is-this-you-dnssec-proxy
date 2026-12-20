@@ -1,35 +1,16 @@
 FROM alpine:3.24 AS build
 
-RUN apk add --no-cache build-base linux-headers curl openssl-dev openssl-libs-static
+RUN apk add --no-cache build-base ldns-dev openssl-dev pkgconf
 
 WORKDIR /src
 
-RUN curl -fsSL -o ldns.tar.gz https://www.nlnetlabs.nl/downloads/ldns/ldns-1.8.4.tar.gz \
-    && echo "838b907594baaff1cd767e95466a7745998ae64bc74be038dccc62e2de2e4247  ldns.tar.gz" | sha256sum -c \
-    && tar -xzf ldns.tar.gz \
-    && cd ldns-1.8.4 \
-    && ./configure --prefix=/usr/local/static --with-ssl=/usr \
-        --disable-shared --enable-static --disable-ldns-config --disable-rpath \
-        --disable-gost --disable-dsa --disable-ed25519 --disable-ed448 \
-        --disable-dane --disable-dane-verify --disable-dane-ta-usage \
-        --without-drill --without-examples \
-    && make -j"$(nproc)" \
-    && make install
-
 COPY src/ /src/proxy/src/
 COPY Makefile /src/proxy/Makefile
-RUN make -C /src/proxy \
-        CFLAGS="-std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-deprecated-declarations -pthread" \
-        CPPFLAGS="-I/usr/local/static/include" \
-        LDFLAGS="-static -static-libgcc" \
-        LDLIBS="/usr/local/static/lib/libldns.a /usr/lib/libssl.a /usr/lib/libcrypto.a -pthread" \
-    && if readelf -d /src/proxy/ity-proxy 2>/dev/null | grep -q NEEDED; then \
-         echo "expected a static binary"; readelf -d /src/proxy/ity-proxy; exit 1; \
-       fi
+RUN make -C /src/proxy
 
 FROM alpine:3.24
 
-RUN apk add --no-cache ca-certificates knot knot-utils su-exec \
+RUN apk add --no-cache ca-certificates knot knot-utils su-exec ldns libssl3 libcrypto3 \
     && addgroup -S -g 1000 ity \
     && adduser -S -D -H -u 1000 -G ity -s /sbin/nologin ity
 
