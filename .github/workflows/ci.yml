@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libldns-dev libssl-dev pkg-config ldnsutils bind9-dnsutils unbound-host
+        run: sudo apt-get update && sudo apt-get install -y libldns-dev libssl-dev pkg-config ldnsutils bind9-dnsutils unbound-host knot
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -42,12 +42,18 @@ jobs:
         run: make -C proxy && make -C proxy test
       - name: ruff and yapf on the live tests
         run: |
-          ruff check --config head/pyproject.toml tests/functional/live_test.py tests/functional/upstream_test.py
-          yapf --style head/pyproject.toml --diff tests/functional/live_test.py tests/functional/upstream_test.py
+          ruff check --config head/pyproject.toml tests/functional/live_test.py tests/functional/upstream_test.py tests/functional/local_copy_test.py
+          yapf --style head/pyproject.toml --diff tests/functional/live_test.py tests/functional/upstream_test.py tests/functional/local_copy_test.py
       - name: live signing test
         run: python tests/functional/live_test.py
       - name: upstream selection test
         run: python tests/functional/upstream_test.py
+      - name: version stamp
+        run: date +%Y%m%d.%H%M > proxy/build.txt
+      - name: build proxy image
+        run: docker build -t ity-proxy:ci proxy
+      - name: local copy container test
+        run: python tests/functional/local_copy_test.py
 
   images:
     runs-on: ubuntu-latest

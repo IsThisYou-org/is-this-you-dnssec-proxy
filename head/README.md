@@ -69,6 +69,12 @@ ity-admin proxy zones 203.0.113.10 example.com
 ity-admin proxy upstream add 203.0.113.10 192.0.2.53
 ity-admin proxy upstream add 203.0.113.10 127.0.0.1 5300 --zone example.com
 ity-admin proxy upstream clear 203.0.113.10
+ity-admin proxy local-copy 203.0.113.10 on
+ity-admin proxy local-copy 203.0.113.10 off --zone example.com
+ity-admin proxy local-copy 203.0.113.10 clear --zone example.com
+ity-admin tsig add xfer.example hmac-sha256 BASE64SECRET
+ity-admin proxy tsig 203.0.113.10 xfer.example
+ity-admin proxy tsig 203.0.113.10 xfer.example --zone example.com
 ity-admin keys generate example.com
 ity-admin ds example.com
 ity-admin status example.com
@@ -108,6 +114,19 @@ default list. `proxy upstream clear --zone` removes one override.
 `proxy list` prints the default list, the overrides, and any zone that
 would be served with no addresses (`no upstreams`). `status` and
 `zone show` print the same gap for each proxy assigned the zone.
+
+`proxy local-copy` is `off` unless it is turned `on`. That setting is the
+default for every zone the proxy serves. `--zone` stores an override for
+one zone. `clear --zone` drops that override so the zone follows the proxy
+again. When the resolved value is on, the proxy keeps a local copy of the
+zone and treats the resolved upstreams as the primaries for that copy.
+
+`tsig add` stores a key name, an algorithm (`hmac-sha256`, `hmac-sha384`,
+or `hmac-sha512`), and a base64 secret. `proxy tsig` attaches a key to a
+proxy, or to one zone on that proxy with `--zone`. `proxy tsig clear`
+removes the proxy key. `proxy tsig clear --zone` drops a per-zone
+attachment so the zone uses the proxy key again. `proxy list`, `zone show`,
+and `status` print `local_copy` and the TSIG key name.
 
 The proxy resolves each of those four fields as the zone value, then the
 config default, then a built-in fallback. The type fallback lists every
@@ -152,7 +171,11 @@ generation, the zones it serves, the upstreams it should query for each of
 those zones, and the private keys of keys that are still published. Every
 key in a zone carries that zone's algorithm, 13 or 14. The zone's
 `upstreams` array is the proxy's override for that zone, or the
-proxy's default list when it has no override. `ETag` is the generation.
+proxy's default list when it has no override. `local_copy` is present and
+true when that proxy keeps a local copy of the zone. `tsig` is present
+when a TSIG key is attached for that proxy and zone; it carries `name`,
+`algorithm`, and `secret`. Both fields are omitted when they are unset.
+`ETag` is the generation.
 `Cache-Control: no-store`. A zone is omitted until that resolved list is
 non-empty and the zone has an active KSK and an active ZSK. The contract is
 [openapi.yaml](openapi.yaml).

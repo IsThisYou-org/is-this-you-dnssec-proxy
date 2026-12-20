@@ -16,9 +16,13 @@ SHA-384.
 Each proxy downloads the zones it serves. That is every serveable zone unless
 `proxy zones` names a shorter list. For each of those zones the download
 carries the upstreams that proxy queries: its override for the zone, or its
-default list when it has no override. A zone may set NODATA type lists and TTL
-bounds; otherwise the config defaults apply, and otherwise the proxy keeps
-its built-in bitmap and the zone TTL cap. Delegation NS is not signed.
+default list when it has no override. A proxy may keep a local copy of a
+zone in the Knot DNS secondary that runs inside the proxy container. The
+resolved upstreams are then the primaries for that copy, and the proxy
+queries the local copy. An optional TSIG key can authenticate transfer and
+NOTIFY. A zone may set NODATA type lists and TTL bounds; otherwise the
+config defaults apply, and otherwise the proxy keeps its built-in bitmap
+and the zone TTL cap. Delegation NS is not signed.
 
 | Directory | Role |
 | --- | --- |

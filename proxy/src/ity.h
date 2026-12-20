@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/socket.h>
 
 #include <ldns/ldns.h>
 
@@ -34,11 +35,24 @@ const ity_dnssec_alg *ity_dnssec_by_number(int number);
 #define ITY_EDE_INVALID_QUERY 30
 #define ITY_UPSTREAM_MAX 8
 #define ITY_HTTP_TIMEOUT_MS 10000
+#define ITY_KNOT_ADDR "127.0.0.1"
+#define ITY_KNOT_PORT 5353
+#define ITY_KNOT_DIR "/dev/shm/knot"
+#define ITY_KNOT_CONF "/dev/shm/knot/knot.conf"
+#define ITY_KNOT_STORE "/opt/data/knot"
+#define ITY_TSIG_NAME_MAX 255
+#define ITY_TSIG_SECRET_MAX 256
 
 typedef struct {
     struct sockaddr_storage addr;
     socklen_t length;
 } ity_upstream;
+
+typedef struct {
+    char *name;
+    char *algorithm;
+    char *secret;
+} ity_tsig;
 
 typedef struct {
     int ksk;
@@ -68,6 +82,11 @@ typedef struct {
     int below_types_set;
     ity_upstream *upstream;
     int nupstreams;
+    /* Primaries from the head end. Used as NOTIFY senders when local_copy is set. */
+    ity_upstream *notify_from;
+    int nnotify;
+    int local_copy;
+    ity_tsig tsig;
     ity_key *keys;
     int nkeys;
     /* 13 or 14. Every key in the zone uses this algorithm. */
@@ -124,6 +143,15 @@ ldns_rr *ity_make_nsec(const ldns_rdf *owner, const ldns_rdf *next_name, uint32_
                        size_t ntypes);
 
 int ity_answer(ity_config *cfg, const uint8_t *query, size_t query_length, uint8_t **out, size_t *out_length, int udp);
+
+int ity_packet_opcode(const uint8_t *query, size_t query_length);
+int ity_notify(ity_config *cfg, const uint8_t *query, size_t query_length, const struct sockaddr_storage *peer,
+               socklen_t peerlen, int udp, uint8_t **out, size_t *out_length);
+
+/* Write knot.conf for the current zones and ask Knot to reload. cfg may be NULL. */
+int ity_knot_apply(const ity_config *cfg);
+int ity_knot_ready(void);
+int ity_knot_write(const ity_config *cfg, const char *path);
 
 /* Bind the DNS sockets. Must run as root when the port is 53. */
 int ity_listen(void);

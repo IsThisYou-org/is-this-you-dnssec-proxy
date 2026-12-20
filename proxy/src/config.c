@@ -38,6 +38,13 @@ static void config_free(ity_config *cfg)
         free(zone->name);
         ldns_rdf_deep_free(zone->apex);
         free(zone->upstream);
+        free(zone->notify_from);
+        free(zone->tsig.name);
+        free(zone->tsig.algorithm);
+        if (zone->tsig.secret) {
+            explicit_bzero(zone->tsig.secret, strlen(zone->tsig.secret));
+            free(zone->tsig.secret);
+        }
         for (int k = 0; k < zone->nkeys; k++) {
             if (zone->keys[k].key)
                 ldns_key_deep_free(zone->keys[k].key);
@@ -266,6 +273,90 @@ static const ity_json *need(const ity_json *obj, const char *key, ity_jtype type
     return value;
 }
 
+static int parse_local_copy(const ity_json *zone, ity_zone *dst, char *err, size_t errlen)
+{
+    const ity_json *value = ity_json_object_get(zone, "local_copy");
+    if (!value)
+        return 0;
+    if (value->type != ITY_JSON_BOOL) {
+        snprintf(err, errlen, "config field local_copy is not a boolean");
+        return -1;
+    }
+    dst->local_copy = value->boolean ? 1 : 0;
+    return 0;
+}
+
+static int tsig_algorithm_ok(const char *algorithm)
+{
+    return strcmp(algorithm, "hmac-sha256") == 0 || strcmp(algorithm, "hmac-sha384") == 0 ||
+           strcmp(algorithm, "hmac-sha512") == 0;
+}
+
+static int parse_tsig(const ity_json *zone, ity_zone *dst, char *err, size_t errlen)
+{
+    const ity_json *obj = ity_json_object_get(zone, "tsig");
+    const ity_json *name;
+    const ity_json *algorithm;
+    const ity_json *secret;
+    uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    if (!obj)
+        return 0;
+    if (obj->type != ITY_JSON_OBJ) {
+        snprintf(err, errlen, "config field tsig is not an object");
+        return -1;
+    }
+    name = ity_json_object_get(obj, "name");
+    algorithm = ity_json_object_get(obj, "algorithm");
+    secret = ity_json_object_get(obj, "secret");
+    if (!name || name->type != ITY_JSON_STR || !name->string[0]) {
+        snprintf(err, errlen, "config field tsig.name is missing");
+        return -1;
+    }
+    if (!algorithm || algorithm->type != ITY_JSON_STR || !tsig_algorithm_ok(algorithm->string)) {
+        snprintf(err, errlen, "config field tsig.algorithm must be hmac-sha256, hmac-sha384, or hmac-sha512");
+        return -1;
+    }
+    if (!secret || secret->type != ITY_JSON_STR || !secret->string[0]) {
+        snprintf(err, errlen, "config field tsig.secret is missing");
+        return -1;
+    }
+    if (strlen(name->string) > ITY_TSIG_NAME_MAX) {
+        snprintf(err, errlen, "config field tsig.name is too long");
+        return -1;
+    }
+    if (ity_b64_decode(secret->string, &raw, &raw_len) != 0 || raw_len < 1) {
+        free(raw);
+        snprintf(err, errlen, "config field tsig.secret is not valid base64");
+        return -1;
+    }
+    free(raw);
+    dst->tsig.name = strdup(name->string);
+    dst->tsig.algorithm = strdup(algorithm->string);
+    dst->tsig.secret = strdup(secret->string);
+    if (!dst->tsig.name || !dst->tsig.algorithm || !dst->tsig.secret) {
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    return 0;
+}
+
+static int fill_local_knot(ity_upstream *up)
+{
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+    if (getaddrinfo(ITY_KNOT_ADDR, "5353", &hints, &res) != 0 || !res)
+        return -1;
+    memcpy(&up->addr, res->ai_addr, res->ai_addrlen);
+    up->length = res->ai_addrlen;
+    freeaddrinfo(res);
+    return 0;
+}
+
 int ity_load_config(const char *text, size_t length, ity_config **out, char *err, size_t errlen)
 {
     ity_json *root = ity_json_parse(text, length, err, errlen);
@@ -334,6 +425,10 @@ int ity_load_config(const char *text, size_t length, ity_config **out, char *err
             goto fail;
         }
         ldns_dname2canonical(dst->apex);
+        if (parse_local_copy(zone, dst, err, errlen) != 0)
+            goto fail;
+        if (parse_tsig(zone, dst, err, errlen) != 0)
+            goto fail;
         if (optional_types(zone, "apex_types", &dst->apex_types, &dst->n_apex_types, &dst->apex_types_set, err,
                            errlen) != 0)
             goto fail;
@@ -381,11 +476,11 @@ int ity_load_config(const char *text, size_t length, ity_config **out, char *err
             snprintf(err, errlen, "zone %s has a bad upstream or key count", dst->name);
             goto fail;
         }
-        dst->upstream = calloc(nup, sizeof *dst->upstream);
+        dst->notify_from = calloc(nup, sizeof *dst->notify_from);
         dst->keys = calloc(nkeys, sizeof *dst->keys);
-        dst->nupstreams = (int)nup;
+        dst->nnotify = (int)nup;
         dst->nkeys = (int)nkeys;
-        if (!dst->upstream || !dst->keys) {
+        if (!dst->notify_from || !dst->keys) {
             snprintf(err, errlen, "out of memory");
             goto fail;
         }
@@ -409,9 +504,25 @@ int ity_load_config(const char *text, size_t length, ity_config **out, char *err
                 snprintf(err, errlen, "upstream %s is not a numeric address", address->string);
                 goto fail;
             }
-            memcpy(&dst->upstream[ui].addr, res->ai_addr, res->ai_addrlen);
-            dst->upstream[ui].length = res->ai_addrlen;
+            memcpy(&dst->notify_from[ui].addr, res->ai_addr, res->ai_addrlen);
+            dst->notify_from[ui].length = res->ai_addrlen;
             freeaddrinfo(res);
+        }
+        if (dst->local_copy) {
+            dst->upstream = calloc(1, sizeof *dst->upstream);
+            dst->nupstreams = 1;
+            if (!dst->upstream || fill_local_knot(&dst->upstream[0]) != 0) {
+                snprintf(err, errlen, "zone %s local_copy could not use the local Knot address", dst->name);
+                goto fail;
+            }
+        } else {
+            dst->upstream = calloc(nup, sizeof *dst->upstream);
+            dst->nupstreams = (int)nup;
+            if (!dst->upstream) {
+                snprintf(err, errlen, "out of memory");
+                goto fail;
+            }
+            memcpy(dst->upstream, dst->notify_from, nup * sizeof *dst->upstream);
         }
         dst->dnskeys = ldns_rr_list_new();
         int active_ksk = 0;
@@ -525,6 +636,8 @@ int ity_fetch_install(int *http_status)
         ity_config *held = ity_config_acquire();
         if (!held)
             return -1;
+        if (!ity_knot_ready() && ity_knot_apply(held) != 0)
+            ity_log(LOG_ERR, "knot reload failed after an unchanged config");
         ity_config_release(held);
         return 0;
     }
@@ -558,6 +671,8 @@ int ity_fetch_install(int *http_status)
     long generation = cfg->generation;
     int nzones = cfg->nzones;
     ity_config_install(cfg);
+    if (ity_knot_apply(cfg) != 0)
+        ity_log(LOG_ERR, "knot reload failed after config generation %ld", generation);
     ity_log(LOG_NOTICE, "loaded config generation %ld (%d zones)", generation, nzones);
     return 1;
 }

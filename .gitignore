@@ -10,6 +10,7 @@ proxy/tests/test_token
 proxy/tests/test_priv
 proxy/tests/test_sign
 proxy/tests/test_rtt
+proxy/tests/test_knot
 .ruff_cache/
 .pytest_cache/
 __pycache__/
